@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 )
 
 // clusterName matches clusterName in the scenario's values.yaml. The AKS cloud.resource_id
@@ -79,6 +80,12 @@ func TestAKSOtelContainerInsights(t *testing.T) {
 	})
 	t.Run("ApiserverTLSServerName", func(t *testing.T) {
 		validateAKSApiserverTLSServerName(t, agentMap)
+	})
+	t.Run("DcgmExporter", func(t *testing.T) {
+		validateAKSDcgmExporter(t, dynamicClient)
+	})
+	t.Run("DcgmHostProfilingScrape", func(t *testing.T) {
+		validateAKSDcgmHostProfilingScrape(t, agentMap)
 	})
 
 	t.Log("AKS OTEL Container Insights scenario validation passed")
@@ -322,4 +329,153 @@ func validateAKSWebhookEnforcerDisabled(t *testing.T, k8sClient *util.K8sClient)
 		}
 	}
 	assert.True(t, foundValidating, "validating webhook configuration %s should exist", validatingName)
+}
+
+// dcgmExporterGVR is the DcgmExporter custom resource the chart renders for the NVIDIA DCGM exporter.
+var dcgmExporterGVR = schema.GroupVersionResource{
+	Group:    "cloudwatch.aws.amazon.com",
+	Version:  "v1alpha1",
+	Resource: "dcgmexporters",
+}
+
+// validateAKSDcgmExporter checks the DcgmExporter resource on AKS. It must select NVIDIA GPU nodes by
+// the AKS accelerator label: the chart's EC2 instance-type allowlist matches no AKS node, so with it the
+// exporter never schedules on any AKS GPU pool. With profiling left at its default (auto) it must also
+// not ask for the DCGM_FI_PROF_* fields, which make the exporter fail to start next to AKS's own
+// exporter on a managed GPU pool.
+func validateAKSDcgmExporter(t *testing.T, client dynamic.Interface) {
+	exporter, err := client.Resource(dcgmExporterGVR).Namespace(minikube.Namespace).Get(
+		context.Background(), "dcgm-exporter", metav1.GetOptions{},
+	)
+	require.NoError(t, err, "the DcgmExporter resource should exist on AKS")
+	assertAKSDcgmExporterSpec(t, exporter)
+}
+
+// assertAKSDcgmExporterSpec holds the checks of validateAKSDcgmExporter that read the resource itself.
+func assertAKSDcgmExporterSpec(t *testing.T, exporter *unstructured.Unstructured) {
+	terms, found, err := unstructured.NestedSlice(exporter.Object,
+		"spec", "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms")
+	require.NoError(t, err)
+	require.True(t, found, "the DcgmExporter should have required node affinity terms")
+
+	// Flatten every match expression to "operator [values]", keyed by label.
+	expressions := map[string]string{}
+	for _, term := range terms {
+		termMap, _ := term.(map[string]interface{})
+		matches, _ := termMap["matchExpressions"].([]interface{})
+		for _, m := range matches {
+			expr, _ := m.(map[string]interface{})
+			key, _ := expr["key"].(string)
+			expressions[key] = fmt.Sprintf("%v %v", expr["operator"], expr["values"])
+		}
+	}
+	assert.Equal(t, "In [nvidia]", expressions["kubernetes.azure.com/accelerator"],
+		"the DcgmExporter should select GPU nodes by kubernetes.azure.com/accelerator on AKS")
+	assert.Equal(t, "In [nvidia]", expressions["accelerator"],
+		"the DcgmExporter should keep the deprecated accelerator label as a fallback for older AKS nodes")
+	assert.NotContains(t, expressions, "node.kubernetes.io/instance-type",
+		"the EC2 instance-type allowlist matches no AKS node and should not be used on AKS")
+
+	metricsConfig, _, _ := unstructured.NestedString(exporter.Object, "spec", "metricsConfig")
+	require.NotEmpty(t, metricsConfig, "the DcgmExporter should have a metricsConfig")
+	assert.Contains(t, metricsConfig, "DCGM_FI_DEV_GPU_UTIL", "the field list should keep the ordinary GPU fields")
+	hasExporterField := false
+	for _, line := range strings.Split(metricsConfig, "\n") {
+		assert.False(t, strings.HasPrefix(line, "DCGM_FI_PROF_"),
+			"profiling is off by default on AKS, but the field list requests: %s", line)
+		if strings.HasPrefix(line, "DCGM_EXP_") {
+			hasExporterField = true
+		}
+	}
+	assert.True(t, hasExporterField,
+		"the DCGM_EXP_* fields are computed by the exporter itself and should stay on AKS")
+}
+
+// validateAKSDcgmHostProfilingScrape checks the profiling-only scrape of AKS's own DCGM exporter. It
+// exists only on the Linux node agent, in its own pipeline next to the unchanged DCGM pipeline, and it
+// reaches the exporter through node discovery narrowed to the agent's own managed-GPU node.
+func validateAKSDcgmHostProfilingScrape(t *testing.T, agentMap map[string]unstructured.Unstructured) {
+	const (
+		hostReceiver = "prometheus/cw_k8s_ci_v0_dcgm_host"
+		hostFilter   = "filter/cw_k8s_ci_v0_dcgm_host"
+		hostScope    = "transform/cw_k8s_ci_v0_set_scope_dcgm_host"
+		hostPipeline = "metrics/cw_k8s_ci_v0_dcgm_host"
+		dcgmPipeline = "metrics/cw_k8s_ci_v0_dcgm"
+	)
+
+	node := otelConfigMapOf(t, agentMap, "cloudwatch-agent")
+	if node != nil {
+		receivers, _, _ := unstructured.NestedMap(node, "receivers")
+		processors, _, _ := unstructured.NestedMap(node, "processors")
+		pipelines, _, _ := unstructured.NestedMap(node, "service", "pipelines")
+
+		assert.Contains(t, receivers, hostReceiver, "node agent should define the AKS host receiver")
+		assert.Contains(t, processors, hostFilter, "node agent should define the profiling-only filter")
+		assert.Contains(t, processors, hostScope, "node agent should define the scope transform for AKS's exporter")
+		assert.Contains(t, pipelines, hostPipeline, "node agent should have its own pipeline for the host scrape")
+		assert.Contains(t, pipelines, dcgmPipeline, "the existing DCGM pipeline should still be present")
+
+		hostReceivers, _, _ := unstructured.NestedStringSlice(pipelines, hostPipeline, "receivers")
+		assert.Equal(t, []string{hostReceiver}, hostReceivers, "%s should read only from the host receiver", hostPipeline)
+		hostProcessors, _, _ := unstructured.NestedStringSlice(pipelines, hostPipeline, "processors")
+		assert.Contains(t, hostProcessors, hostFilter, "%s should use the profiling-only filter", hostPipeline)
+		assert.Contains(t, hostProcessors, hostScope, "%s should use the host scope transform", hostPipeline)
+		dcgmReceivers, _, _ := unstructured.NestedStringSlice(pipelines, dcgmPipeline, "receivers")
+		assert.NotContains(t, dcgmReceivers, hostReceiver,
+			"the existing DCGM pipeline should not read from the host receiver")
+
+		assert.Contains(t, fmt.Sprint(processors[hostFilter]), `not IsMatch(name, "^DCGM_FI_PROF_")`,
+			"the host scrape should keep only the DCGM_FI_PROF_* fields")
+		scope := fmt.Sprint(processors[hostScope])
+		assert.Contains(t, scope, "github.com/NVIDIA/dcgm-exporter", "the host series should carry the DCGM exporter scope name")
+		assert.Contains(t, scope, `set(scope.version, "")`,
+			"the host series should not be stamped with this chart's exporter image tag")
+
+		jobs, _, _ := unstructured.NestedSlice(receivers, hostReceiver, "config", "scrape_configs")
+		if assert.Len(t, jobs, 1, "the host receiver should have exactly one scrape job") {
+			job, _ := jobs[0].(map[string]interface{})
+			assert.Equal(t, "dcgm-host", job["job_name"])
+			assert.NotContains(t, job, "static_configs", "the target comes from node discovery, not a fixed list")
+
+			discovery, _ := job["kubernetes_sd_configs"].([]interface{})
+			if assert.Len(t, discovery, 1, "the job should use one service discovery config") {
+				discoveryConfig, _ := discovery[0].(map[string]interface{})
+				assert.Equal(t, "node", discoveryConfig["role"], "AKS's exporter is a host service, so discovery is by node, not pod")
+			}
+
+			relabels, _ := job["relabel_configs"].([]interface{})
+			hasRule := func(match func(rule map[string]interface{}) bool) bool {
+				for _, r := range relabels {
+					if rule, ok := r.(map[string]interface{}); ok && match(rule) {
+						return true
+					}
+				}
+				return false
+			}
+			keepsLabel := func(sourceLabel, regex string) func(map[string]interface{}) bool {
+				return func(rule map[string]interface{}) bool {
+					sources, _ := rule["source_labels"].([]interface{})
+					return rule["action"] == "keep" && rule["regex"] == regex &&
+						len(sources) == 1 && sources[0] == sourceLabel
+				}
+			}
+			assert.True(t, hasRule(keepsLabel("__meta_kubernetes_node_name", "${env:K8S_NODE_NAME}")),
+				"the job should keep only the agent's own node")
+			assert.True(t, hasRule(keepsLabel("__meta_kubernetes_node_label_kubernetes_azure_com_dcgm_exporter", "enabled")),
+				"the job should keep only nodes labelled kubernetes.azure.com/dcgm-exporter=enabled")
+			assert.True(t, hasRule(func(rule map[string]interface{}) bool {
+				return rule["target_label"] == "__address__" && rule["replacement"] == "${env:HOST_IP}:19400"
+			}), "the job should scrape the node's host address on port 19400")
+		}
+	}
+
+	// Only the Linux node agent scrapes the host exporter: not the cluster scraper, not the Windows agents.
+	for name, agent := range agentMap {
+		if name == "cloudwatch-agent" {
+			continue
+		}
+		otelConfig, _, _ := unstructured.NestedString(agent.Object, "spec", "otelConfig")
+		assert.NotContains(t, otelConfig, "dcgm_host", "%s should not carry the AKS host scrape", name)
+		assert.NotContains(t, otelConfig, "19400", "%s should not scrape AKS's DCGM exporter port", name)
+	}
 }
