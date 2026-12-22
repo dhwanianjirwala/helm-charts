@@ -20,7 +20,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-# The default field list: 50 fields and the driver version label.
+# The default field list: 49 fields and the driver version label.
 expected_names=(
     DCGM_FI_DEV_GPU_UTIL
     DCGM_FI_DEV_MEM_COPY_UTIL
@@ -28,7 +28,6 @@ expected_names=(
     DCGM_FI_DEV_FB_USED
     DCGM_FI_DEV_FB_TOTAL
     DCGM_FI_DEV_FB_USED_PERCENT
-    DCGM_FI_DEV_MEMORY_TEMP
     DCGM_FI_DEV_GPU_TEMP
     DCGM_FI_DEV_POWER_USAGE
     DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION
