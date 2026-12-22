@@ -51,10 +51,11 @@ OP_FLAG='"--manage-prometheus-crds"'
 # Target Allocator Secret access (otelPrometheusMonitor.readSecrets). The exact verbs are checked below.
 TA_SECRETS_RBAC='resources: \["secrets"\]'
 
-# render <args...> -> echoes the rendered manifests
+# render <args...> -> echoes the rendered manifests. --no-hooks leaves out the crds.upgradeJob
+# hook, whose ConfigMaps hold the CRD files (tests/crd_upgrade_job.sh covers it).
 render() {
     # shellcheck disable=SC2068
-    helm template t "$CHART_DIR" \
+    helm template t "$CHART_DIR" --no-hooks \
         --kube-version 1.35.0 \
         --set region=us-west-2 \
         --set clusterName=test-cluster $@ 2>&1
@@ -597,6 +598,146 @@ for a in (NODE, SCRAPER):
 print("ok")' $MON $extra --set-json "otelFilters=$value"
     done
 done
+
+printf "\n${Y}== each Target Allocator ServiceAccount is bound ==${N}\n"
+# ta_subjects <render-args...>: the ServiceAccounts the TA ClusterRoleBinding binds, in order.
+ta_subjects() {
+    render "$@" | python3 -c '
+import sys, yaml
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d.get("kind") == "ClusterRoleBinding" and d["metadata"]["name"] == "cloudwatch-agent-target-allocator-rolebinding":
+        print(" ".join("%s/%s" % (s["namespace"], s["name"]) for s in d["subjects"]))'
+}
+# expect_subjects <desc> <want> <render-args...>
+expect_subjects() {
+    local desc="$1" want="$2"; shift 2
+    local got
+    got="$(ta_subjects "$@")"
+    if [[ "$got" == "$want" ]]; then pass "$desc"; else fail "$desc: got [$got], want [$want]"; fi
+}
+expect_subjects "default agents => both TA ServiceAccounts and the pre-upgrade one" \
+    "amazon-cloudwatch/cloudwatch-agent-target-allocator amazon-cloudwatch/cloudwatch-agent-cluster-scraper-target-allocator amazon-cloudwatch/target-allocator-service-acct" \
+    $MON --namespace amazon-cloudwatch
+expect_subjects "own agent names => their TA ServiceAccounts" \
+    "default/pm-node-target-allocator default/pm-central-target-allocator default/target-allocator-service-acct" \
+    $MON -f "$OWN_AGENTS"
+expect_subjects "unnamed agent => the default agent name's TA ServiceAccount, once" \
+    "default/cloudwatch-agent-target-allocator default/target-allocator-service-acct" \
+    $MON -f "$UNNAMED"
+
+printf "\n${Y}== cluster-scraper memory limit ==${N}\n"
+# The template replaces the cluster-scraper's limit only while it equals the chart's agent default.
+default_limit="$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["agent"]["resources"]["limits"]["memory"])' "$CHART_DIR/values.yaml")"
+if [[ "$default_limit" == "512Mi" ]]; then
+    pass "values.yaml agent memory limit matches the template's chart default (512Mi)"
+else
+    fail "values.yaml agent memory limit is $default_limit; update the 512Mi check in templates/linux/cloudwatch-agent-custom-resource.yaml"
+fi
+expect_py "default => 1Gi on the cluster-scraper, node agent unchanged" '
+s, n = agents[SCRAPER]["spec"]["resources"], agents[NODE]["spec"]["resources"]
+assert s == {"limits": {"cpu": "500m", "memory": "1Gi"}, "requests": {"cpu": "250m", "memory": "128Mi"}}, s
+assert n["limits"]["memory"] == "512Mi", n
+print("ok")' $MON
+expect_py "clusterScraperMemoryLimit => used on the cluster-scraper" '
+assert agents[SCRAPER]["spec"]["resources"]["limits"]["memory"] == "1536Mi", agents[SCRAPER]["spec"]["resources"]
+print("ok")' $MON --set otelPrometheusMonitor.clusterScraperMemoryLimit=1536Mi
+expect_py "agent.resources memory limit set => kept on both agents" '
+for a in (NODE, SCRAPER):
+    assert agents[a]["spec"]["resources"]["limits"]["memory"] == "2Gi", (a, agents[a]["spec"]["resources"])
+print("ok")' $MON --set agent.resources.limits.memory=2Gi
+SCRAPER_LIMIT="$tmp_dir/scraper-limit.yaml"
+cat > "$SCRAPER_LIMIT" <<'EOF2'
+agents:
+  - name: cloudwatch-agent
+  - name: cloudwatch-agent-cluster-scraper
+    mode: deployment
+    resources:
+      limits:
+        memory: 768Mi
+EOF2
+expect_py "cluster-scraper entry memory limit set => kept" '
+assert agents[SCRAPER]["spec"]["resources"]["limits"]["memory"] == "768Mi", agents[SCRAPER]["spec"]["resources"]
+print("ok")' $MON -f "$SCRAPER_LIMIT"
+expect_py "otelContainerInsights cluster-scraper without otelPrometheusMonitor => unchanged" '
+assert agents[SCRAPER]["spec"]["resources"]["limits"]["memory"] == "512Mi", agents[SCRAPER]["spec"]["resources"]
+print("ok")' $CI
+
+printf "\n${Y}== installed AmazonCloudWatchAgent CRD check (helm upgrade keeps old CRDs) ==${N}\n"
+# cloudwatch-agent.validate-agent-crd reads the installed CRD with lookup when
+# crds.upgradeJob is disabled. lookup is empty without a cluster, so these cases call its
+# schema check on CRD files through a probe
+# template in a copy of the chart: the bundled CRD, and copies with the parts an older
+# chart's CRD lacks removed.
+CRD_PROBE="$tmp_dir/crd-probe"
+mkdir -p "$CRD_PROBE"
+cp -r "$CHART_DIR" "$CRD_PROBE/chart"
+mkdir -p "$CRD_PROBE/chart/probe"
+cat > "$CRD_PROBE/chart/templates/zz-crd-probe.yaml" <<'EOT'
+{{- $crd := dict }}
+{{- with .Values.probeCRD }}{{ $crd = $.Files.Get (printf "probe/%s.yaml" .) | fromYaml }}{{ end }}
+{{- include "cloudwatch-agent.validate-agent-crd-schema" (dict "crd" $crd "Values" .Values "chartVersion" .Chart.Version) }}
+# crd-check: ok
+EOT
+python3 - "$CHART_DIR/crds/cloudwatch.aws.amazon.com_amazoncloudwatchagents.yaml" "$CRD_PROBE/chart/probe" <<'EOF'
+import copy, sys, yaml
+base = yaml.safe_load(open(sys.argv[1]))
+out = sys.argv[2]
+def ta(d):
+    v = [x for x in d["spec"]["versions"] if x["name"] == "v1alpha1"][0]
+    return v["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["targetAllocator"]["properties"]
+def no_per_node(d):
+    ta(d)["allocationStrategy"]["enum"] = ["consistent-hashing"]
+def no_scraper_role(d):
+    del ta(d)["prometheusCR"]["properties"]["scraperRole"]
+def flat_selectors(d):
+    for k in ("serviceMonitorSelector", "podMonitorSelector"):
+        ta(d)["prometheusCR"]["properties"][k] = {"type": "object", "additionalProperties": {"type": "string"}}
+cases = {"current": [], "no-per-node": [no_per_node], "no-scraper-role": [no_scraper_role],
+         "flat-selectors": [flat_selectors], "old": [no_per_node, no_scraper_role, flat_selectors]}
+for name, edits in cases.items():
+    d = copy.deepcopy(base)
+    for e in edits:
+        e(d)
+    yaml.safe_dump(d, open("%s/%s.yaml" % (out, name), "w"))
+EOF
+# crd_probe <probeCRD or ""> <args...> -> the probe's output, or the render error
+crd_probe() {
+    local crd="$1"; shift
+    # shellcheck disable=SC2068
+    helm template t "$CRD_PROBE/chart" --set region=us-west-2 --set clusterName=test-cluster \
+        ${crd:+--set probeCRD=$crd} --show-only templates/zz-crd-probe.yaml $@ 2>&1
+}
+expect_crd_ok() {
+    local desc="$1"; shift
+    local out
+    out="$(crd_probe "$@")"
+    if printf '%s\n' "$out" | grep -q '^# crd-check: ok$'; then pass "$desc"; else fail "$desc: $(printf '%s' "$out" | head -c 300)"; fi
+}
+expect_crd_fail() {
+    local desc="$1" want="$2"; shift 2
+    local out
+    if out="$(crd_probe "$@")"; then fail "$desc (render succeeded)"
+    elif printf '%s\n' "$out" | grep -qF -- "$want"; then pass "$desc"
+    else fail "$desc (wrong error: $(printf '%s' "$out" | head -c 300))"; fi
+}
+SEL='otelPrometheusMonitor.serviceMonitorSelector={"matchLabels":{"cloudwatch":"true"}}'
+expect_crd_ok   "no CRD to read (helm template, offline render) => check skipped" "" $MON
+expect_crd_ok   "this chart's CRD => passes" current $MON
+expect_crd_ok   "this chart's CRD with a selector => passes" current $MON --set-json "$SEL"
+expect_crd_fail "CRD without per-node => fails" "lacks targetAllocator.allocationStrategy per-node." no-per-node $MON
+expect_crd_fail "CRD without scraperRole => fails" "lacks targetAllocator.prometheusCR.scraperRole." no-scraper-role $MON
+expect_crd_ok   "flat-map selectors, no selector set => passes" flat-selectors $MON
+expect_crd_fail "flat-map selectors with serviceMonitorSelector set => fails" "lacks targetAllocator.prometheusCR.serviceMonitorSelector as a label selector." flat-selectors $MON --set-json "$SEL"
+expect_crd_fail "older chart's CRD => names everything it lacks" \
+    "lacks targetAllocator.allocationStrategy per-node, targetAllocator.prometheusCR.scraperRole." old $MON
+expect_crd_fail "older chart's CRD => tells the user how to apply the CRDs" \
+    "kubectl apply --server-side --force-conflicts -f amazon-cloudwatch-observability/crds/" old $MON
+expect_crd_fail "older chart's CRD => pulls this chart version" \
+    "--version $(awk '/^version:/{print $2}' "$CHART_DIR/Chart.yaml") --untar" old $MON
+expect_crd_fail "older chart's CRD, Job disabled => says so and how to turn it on" \
+    "crds.upgradeJob, which updates them before each upgrade, is disabled. Set crds.upgradeJob.enabled=true" old $MON --set crds.upgradeJob.enabled=false
+expect_crd_fail "older chart's CRD, Job enabled in a region without a mirror => names the region, not enabled=true" \
+    "crds.upgradeJob, which updates them before each upgrade, doesn't run in cn-north-1, which can't pull its image without a crds.upgradeJob.image.repositoryDomainMap entry for the region. Apply this chart's CRDs" old $MON --set region=cn-north-1
 
 printf "\n${Y}== Summary ==${N}\n"
 printf "passed: ${G}%s${N}, failed: ${R}%s${N}\n" "$pass_count" "$fail_count"

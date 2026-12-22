@@ -192,6 +192,16 @@ assert [n for n in x if "ci_v0" in n] == ["sigv4auth/cw_k8s_ci_v0_metrics_dest"]
 assert sorted(cfg["service"]["extensions"]) == sorted(x), cfg["service"]["extensions"]
 assert cfg["service"]["telemetry"] == {"metrics": {"level": "none"}}
 assert cfg["processors"]["batch/cw_k8s_otlp_logs"]["metadata_keys"] == ["aws.log.group.name", "aws.log.stream.name"]
+# Pins the batch sizes and the exporter byte splits that keep requests
+# within the CloudWatch OTLP endpoint limits.
+b = {n: (cfg["processors"][n]["send_batch_size"], cfg["processors"][n]["send_batch_max_size"]) for n in
+     ["batch/cw_k8s_otlp_metrics", "batch/cw_k8s_otlp_traces", "batch/cw_k8s_otlp_logs"]}
+assert b == {"batch/cw_k8s_otlp_metrics": (1000, 1000), "batch/cw_k8s_otlp_traces": (5000, 5000),
+             "batch/cw_k8s_otlp_logs": (1000, 1000)}, b
+assert cfg["exporters"]["otlphttp/cw_k8s_otlp_logs"]["sending_queue"] == {
+    "batch": {"sizer": "bytes", "min_size": 0, "max_size": 614400}}, cfg["exporters"]["otlphttp/cw_k8s_otlp_logs"]
+assert cfg["exporters"]["otlphttp/cw_k8s_otlp_traces"]["sending_queue"] == {
+    "batch": {"sizer": "bytes", "min_size": 0, "max_size": 4194304}}, cfg["exporters"]["otlphttp/cw_k8s_otlp_traces"]
 '
 
 check "Default values — pod association, metadata and the identity sources" '
@@ -203,8 +213,20 @@ assert p["pod_association"] == [
     {"sources": [{"from": "resource_attribute", "name": "k8s.pod.name"}, {"from": "resource_attribute", "name": "k8s.namespace.name"}]},
     {"sources": [{"from": "connection"}]}], p["pod_association"]
 for m in ["k8s.namespace.name", "k8s.pod.name", "k8s.pod.uid", "k8s.pod.start_time", "k8s.container.name", "k8s.node.name",
-          "k8s.deployment.name", "k8s.replicaset.name", "k8s.statefulset.name", "k8s.daemonset.name", "k8s.job.name", "k8s.cronjob.name"]:
+          "k8s.replicaset.name", "k8s.statefulset.name", "k8s.daemonset.name", "k8s.job.name", "k8s.cronjob.name"]:
     assert m in p["extract"]["metadata"], m
+# k8s.deployment.name comes from the ReplicaSet name and the pod-template-hash label, not
+# from the processor, which would start a cluster-wide ReplicaSet informer per pipeline.
+assert "k8s.deployment.name" not in p["extract"]["metadata"]
+assert {"tag_name": "_tmp.k8s.pod_template_hash", "key": "pod-template-hash", "from": "pod"} in p["extract"]["labels"]
+assert "k8s.deployment.name" not in cfg["processors"]["k8sattributes/cw_k8s_otlp_profiles"]["extract"]["metadata"]
+for group in ["log_statements", "metric_statements", "profile_statements", "trace_statements"]:
+    s = statements(cfg, "transform/cw_k8s_otlp_enrich", group)
+    d = [i for i, x in enumerate(s) if x.startswith("set(resource.attributes[\"k8s.deployment.name\"], TrimSuffix(")]
+    w = [i for i, x in enumerate(s) if "[\"k8s.workload.name\"]" in x]
+    assert len(d) == 1 and d[0] < min(w), (group, d, w)
+    assert s[d[0] + 1] == "delete_key(resource.attributes, \"_tmp.k8s.pod_template_hash\")", s[d[0] + 1]
+    assert " where (resource.attributes[\"k8s.deployment.name\"] == nil or resource.attributes[\"k8s.deployment.name\"] == \"\") and " in s[d[0]], "a sender-set k8s.deployment.name is kept"
 assert [x["key"] for x in p["extract"]["annotations"]] == ["resource.opentelemetry.io/" + k for k in ["service.name", "service.namespace", "service.version", "service.instance.id"]]
 assert [x for x in p["extract"]["labels"] if x.get("tag_name", "").startswith("_tmp.service_identity.")] == [], "well-known labels are opt-in"
 p = render("--set", "otelServiceIdentity.useAppLabels=true")[AGENT]["cfg"]["processors"]["k8sattributes/cw_k8s_otlp_pod"]

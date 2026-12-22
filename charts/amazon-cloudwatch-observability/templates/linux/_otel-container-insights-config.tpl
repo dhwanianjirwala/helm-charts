@@ -1018,7 +1018,7 @@ processors:
       metadata:
         - k8s.pod.uid
         - k8s.node.name
-        - k8s.deployment.name
+        # Not k8s.deployment.name: see otel-shared.deploymentNameStatements.
         - k8s.statefulset.name
         - k8s.daemonset.name
         - k8s.replicaset.name
@@ -1029,6 +1029,7 @@ processors:
       annotations:
         {{- include "service-identity.extractAnnotations" . | nindent 8 }}
       labels:
+        {{- include "otel-shared.podTemplateHashExtract" . | nindent 8 }}
         {{- include "otel-container-insights.k8sattributesLabels" (dict "Values" .Values "from" "pod") | trim | nindent 8 }}
         {{- with include "service-identity.extractLabels" . | trim }}
         {{- . | nindent 8 }}
@@ -1095,6 +1096,7 @@ processors:
     metric_statements:
       - context: datapoint
         statements:
+          {{- include "otel-shared.deploymentNameStatements" (dict "r" "resource.attributes") | nindent 10 }}
           - set(resource.attributes["k8s.workload.name"], resource.attributes["k8s.deployment.name"]) where resource.attributes["k8s.deployment.name"] != nil
           - set(resource.attributes["k8s.workload.type"], "Deployment") where resource.attributes["k8s.deployment.name"] != nil
           - set(resource.attributes["k8s.workload.name"], resource.attributes["k8s.statefulset.name"]) where resource.attributes["k8s.workload.name"] == nil and resource.attributes["k8s.statefulset.name"] != nil
@@ -1313,25 +1315,20 @@ processors:
       - k8s.namespace.name
       - k8s.container.name
 
-  transform/cw_k8s_ci_v0_ebs_csi_promote:
-    error_mode: ignore
-    metric_statements:
-      - context: datapoint
-        statements:
-          - set(resource.attributes["instance_id"], attributes["instance_id"]) where attributes["instance_id"] != nil
-          - set(resource.attributes["volume_id"], attributes["volume_id"]) where attributes["volume_id"] != nil
-          - delete_key(attributes, "instance_id") where attributes["instance_id"] != nil
-          - delete_key(attributes, "volume_id") where attributes["volume_id"] != nil
+  # The EBS CSI and LIS CSI receivers emit one resource per scrape, with
+  # instance_id and volume_id on the datapoints. Grouping by those keys moves
+  # them to the resource and gives each volume its own resource. Datapoints
+  # without a volume, such as the NVMe collector metrics, keep a resource
+  # without volume_id.
+  groupbyattrs/cw_k8s_ci_v0_ebs_csi:
+    keys:
+      - instance_id
+      - volume_id
 
-  transform/cw_k8s_ci_v0_lis_csi_promote:
-    error_mode: ignore
-    metric_statements:
-      - context: datapoint
-        statements:
-          - set(resource.attributes["instance_id"], attributes["instance_id"]) where attributes["instance_id"] != nil
-          - set(resource.attributes["volume_id"], attributes["volume_id"]) where attributes["volume_id"] != nil
-          - delete_key(attributes, "instance_id") where attributes["instance_id"] != nil
-          - delete_key(attributes, "volume_id") where attributes["volume_id"] != nil
+  groupbyattrs/cw_k8s_ci_v0_lis_csi:
+    keys:
+      - instance_id
+      - volume_id
 
   {{- if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}
 
@@ -1350,6 +1347,7 @@ processors:
           # Derive k8s.workload.name and k8s.workload.type — matches metrics'
           # transform/cw_k8s_ci_v0_set_workload exactly so metrics and logs use
           # the same workload identity for the same pod.
+          {{- include "otel-shared.deploymentNameStatements" (dict "r" "attributes") | nindent 10 }}
           - set(attributes["k8s.workload.name"], attributes["k8s.deployment.name"]) where attributes["k8s.deployment.name"] != nil
           - set(attributes["k8s.workload.type"], "Deployment") where attributes["k8s.deployment.name"] != nil
           - set(attributes["k8s.workload.name"], attributes["k8s.statefulset.name"]) where attributes["k8s.workload.name"] == nil and attributes["k8s.statefulset.name"] != nil
@@ -1739,7 +1737,7 @@ service:
         - transform/cw_k8s_ci_v0_set_unit
         - metricstarttime/cw_k8s_ci_v0
         - transform/cw_k8s_ci_v0_set_cluster_name
-        - transform/cw_k8s_ci_v0_ebs_csi_promote
+        - groupbyattrs/cw_k8s_ci_v0_ebs_csi
         - transform/cw_k8s_ci_v0_set_node_name
         - transform/cw_k8s_ci_v0_promote_node_name
         - resourcedetection/cw_k8s_ci_v0
@@ -1917,7 +1915,7 @@ service:
         - transform/cw_k8s_ci_v0_set_unit
         - metricstarttime/cw_k8s_ci_v0
         - transform/cw_k8s_ci_v0_set_cluster_name
-        - transform/cw_k8s_ci_v0_lis_csi_promote
+        - groupbyattrs/cw_k8s_ci_v0_lis_csi
         - transform/cw_k8s_ci_v0_set_node_name
         - transform/cw_k8s_ci_v0_promote_node_name
         - resourcedetection/cw_k8s_ci_v0
