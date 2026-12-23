@@ -50,9 +50,10 @@ DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL, counter, NVLink link recoveries that f
 DCGM_FI_DEV_NVLINK_ECC_ERROR_TOTAL, counter, NVLink ECC data errors for all links.
 DCGM_FI_DRIVER_VERSION, label, Driver Version.` }}
 {{- /*
-  dcgmExporter.profiling decides whether the DCGM_FI_PROF_* (profiling) fields are requested:
-  "enabled" always, "disabled" never, "auto" everywhere except AKS (see the
-  dcgm-exporter.profiling helper for how the value is read and validated).
+  dcgmExporter.profiling (false by default) decides where the DCGM_FI_PROF_* (profiling) fields
+  come from. Off: this exporter asks for them. On: this exporter leaves them out and the agent
+  takes them from the DCGM exporter that runs on the host (see the dcgm-exporter.hostProfiling
+  helper). It is not tied to a platform.
 
   Why it exists: on pre-Hopper GPUs only one DCGM hostengine per node can hold the GPU's
   profiling counters. Any number of clients of that one engine can read DCGM_FI_PROF_* from
@@ -65,18 +66,16 @@ DCGM_FI_DRIVER_VERSION, label, Driver Version.` }}
   boot. (The host's nvidia-dcgm service is not the holder: nothing connects to it, so
   pointing this exporter at it, with --remote-hostengine-info, does not help.) This
   exporter embeds its own engine too, so it loses. Leaving the profiling fields out lets it
-  run; AKS's exporter still serves five of them on :19400, and with `auto` the agent scrapes
-  those five (see the dcgm_host receiver in _otel-container-insights-config.tpl).
+  run; AKS's exporter still serves five of them on :19400, and the agent scrapes those five
+  (see the dcgm_host receiver in _otel-container-insights-config.tpl).
   The DCGM_EXP_* fields are computed by the exporter itself, not by the profiling module,
   so they stay.
 
-  `auto` cannot tell a managed pool from a driver-only one: k8sMode is cluster-wide, and
-  Helm renders one field list that every node receives. On a cluster whose GPU pools are all
-  driver-only or bring-your-own-driver, where nothing competes for the counters, set
-  dcgmExporter.profiling to "enabled".
+  The flag is cluster-wide: Helm renders one field list that every node receives. Set it on a
+  cluster whose GPU pools are AKS managed pools. Leave it off when the GPU pools are driver-only or
+  bring-your-own-driver, where nothing competes for the counters.
 */}}
-{{- $profiling := include "dcgm-exporter.profiling" . }}
-{{- if or (eq $profiling "disabled") (and (eq $profiling "auto") (eq .Values.k8sMode "AKS")) }}
+{{- if include "dcgm-exporter.hostProfiling" . }}
 {{- $metricsConfig = regexReplaceAll "(?m)^DCGM_FI_PROF_.*\n?" $metricsConfig "" }}
 {{- end }}
 apiVersion: cloudwatch.aws.amazon.com/v1alpha1

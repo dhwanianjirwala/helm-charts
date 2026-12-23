@@ -1043,35 +1043,19 @@ Create the name of the service account to use for dcgm exporter
 {{- end }}
 
 {{/*
-Whether the DCGM exporter asks for the DCGM_FI_PROF_* (profiling) fields, from
-dcgmExporter.profiling. Returns auto, enabled or disabled. A boolean is accepted as enabled
-or disabled (Helm's `default` would turn false into auto, so it is handled here), null means
-auto, and anything else fails the render.
+"true" when the DCGM_FI_PROF_* (profiling) fields come from a DCGM exporter that runs on the host, from
+dcgmExporter.profiling (a boolean, false by default) with the exporter enabled. Then this chart's exporter
+leaves the profiling fields out, and the agent scrapes the host's exporter for its profiling fields: on an
+AKS managed GPU pool that exporter runs on every node, labelled kubernetes.azure.com/dcgm-exporter=enabled,
+and holds the GPU's profiling counters. Empty otherwise: this chart's exporter asks for the profiling
+fields itself and the agent scrapes nothing extra. The value is not tied to a platform.
 */}}
-{{- define "dcgm-exporter.profiling" -}}
-{{- $profiling := .Values.dcgmExporter.profiling -}}
-{{- if kindIs "invalid" $profiling -}}
-{{- $profiling = "auto" -}}
+{{- define "dcgm-exporter.hostProfiling" -}}
+{{- $flag := .Values.dcgmExporter.profiling -}}
+{{- if not (or (kindIs "invalid" $flag) (kindIs "bool" $flag)) -}}
+{{- fail (printf "dcgmExporter.profiling must be true or false, got %v" $flag) -}}
 {{- end -}}
-{{- if kindIs "bool" $profiling -}}
-{{- $profiling = ternary "enabled" "disabled" $profiling -}}
-{{- end -}}
-{{- if not (has $profiling (list "auto" "enabled" "disabled")) -}}
-{{- fail (printf "dcgmExporter.profiling must be auto, enabled or disabled (or a boolean), got %v" $profiling) -}}
-{{- end -}}
-{{- $profiling -}}
-{{- end -}}
-
-{{/*
-"true" when the agent scrapes AKS's own DCGM exporter, and only for its profiling fields.
-That is the case on AKS with dcgmExporter.profiling left at auto: this chart's exporter then
-leaves the profiling fields out, because on a managed GPU pool AKS's exporter holds the
-profiling counters, and the agent takes them from AKS's exporter instead. It is off for
-enabled (this exporter serves them, a scrape would report them twice) and for disabled (no
-profiling metrics were asked for). Empty otherwise.
-*/}}
-{{- define "dcgm-exporter.aksHostProfiling" -}}
-{{- if and (eq .Values.k8sMode "AKS") .Values.dcgmExporter.enabled (eq (include "dcgm-exporter.profiling" .) "auto") -}}
+{{- if and .Values.dcgmExporter.enabled $flag -}}
 true
 {{- end -}}
 {{- end -}}

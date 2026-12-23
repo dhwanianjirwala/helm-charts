@@ -76,7 +76,7 @@ receivers:
                 - dcgm-exporter-service:9400
   {{- end }}
 
-  {{- if include "dcgm-exporter.aksHostProfiling" . }}
+  {{- if include "dcgm-exporter.hostProfiling" . }}
   # AKS's own DCGM exporter, a host service on every managed GPU node. Only its profiling
   # fields are kept (filter/cw_k8s_ci_v0_dcgm_host). AKS's exporter has no TLS, so this is plain HTTP.
   prometheus/cw_k8s_ci_v0_dcgm_host:
@@ -558,7 +558,7 @@ processors:
       metric:
         - IsMatch(name, "^(up|scrape_duration_seconds|scrape_samples_scraped|scrape_samples_post_metric_relabeling|scrape_series_added|node_scrape_collector_duration_seconds|node_scrape_collector_success)$")
 
-{{- if include "dcgm-exporter.aksHostProfiling" . }}
+{{- if include "dcgm-exporter.hostProfiling" . }}
   # AKS's exporter serves a field list of its own, and nine of its families are ones this chart's
   # exporter also serves. Keep only the profiling fields, which this chart's exporter leaves out
   # on AKS; everything else comes from this chart's exporter, so nothing is reported twice.
@@ -639,7 +639,7 @@ processors:
           - set(unit, "By/s") where name == "DCGM_FI_PROF_PCIE_RX_BYTES"
           - set(unit, "By/s") where name == "DCGM_FI_PROF_NVLINK_TX_BYTES"
           - set(unit, "By/s") where name == "DCGM_FI_PROF_NVLINK_RX_BYTES"
-{{- if include "dcgm-exporter.aksHostProfiling" . }}
+{{- if include "dcgm-exporter.hostProfiling" . }}
           # AKS's exporter names two profiling fields differently from this chart's
           - set(unit, "1") where name == "DCGM_FI_PROF_GR_ENGINE_ACTIVE"
           - set(unit, "1") where name == "DCGM_FI_PROF_DRAM_ACTIVE"
@@ -724,7 +724,7 @@ processors:
           - set(attributes["cloudwatch.pipeline"], "dcgm")
   {{- end }}
 
-  {{- if include "dcgm-exporter.aksHostProfiling" . }}
+  {{- if include "dcgm-exporter.hostProfiling" . }}
   transform/cw_k8s_ci_v0_set_scope_dcgm_host:
     error_mode: ignore
     metric_statements:
@@ -1624,7 +1624,7 @@ service:
         - otlphttp/cw_k8s_ci_v0_metrics_dest
     {{- end }}
 
-    {{- if include "dcgm-exporter.aksHostProfiling" . }}
+    {{- if include "dcgm-exporter.hostProfiling" . }}
     metrics/cw_k8s_ci_v0_dcgm_host:
       receivers: [prometheus/cw_k8s_ci_v0_dcgm_host]
       processors: [filter/cw_k8s_ci_v0_scrape_metadata, filter/cw_k8s_ci_v0_dcgm_host, transform/cw_k8s_ci_v0_drop_deprecated_semconv, transform/cw_k8s_ci_v0_set_unit, metricstarttime/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_cluster_name, groupbyattrs/cw_k8s_ci_v0_dcgm, transform/cw_k8s_ci_v0_dcgm_promote, {{ if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}transform/cw_k8s_ci_v0_device_namespaces, {{ end }}k8sattributes/cw_k8s_ci_v0_pod, transform/cw_k8s_ci_v0_set_node_name, transform/cw_k8s_ci_v0_promote_node_name, k8sattributes/cw_k8s_ci_v0_node, resourcedetection/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_scope_dcgm_host, transform/cw_k8s_ci_v0_clear_schema_url, transform/cw_k8s_ci_v0_set_cloud_resource_id, transform/cw_k8s_ci_v0_set_workload, transform/cw_k8s_ci_v0_service_identity, transform/cw_k8s_ci_v0_pod_topology, {{ if include "otel-container-insights.metricsLabelFilterEnabled" . }}transform/cw_k8s_ci_v0_metrics_labels, {{ end }}awsattributelimit/cw_k8s_ci_v0, {{ if include "otel-container-insights.metricNamesFilterEnabled" . }}filter/cw_k8s_ci_v0_metric_names, {{ end }}batch/cw_k8s_ci_v0_metrics_dest]

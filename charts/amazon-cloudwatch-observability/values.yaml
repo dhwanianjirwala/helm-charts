@@ -837,21 +837,18 @@ agent:
 dcgmExporter:
   enabled: true
   enableDRACorrelation: true
-  ## Whether the exporter asks DCGM for the DCGM_FI_PROF_* (profiling) fields.
-  ##   auto      requested on every platform except AKS (k8sMode: AKS), where they are left out and the
-  ##             agent scrapes AKS's own exporter for them on managed GPU nodes (default)
-  ##   enabled   always requested
-  ##   disabled  never requested
-  ## On GPUs older than Hopper only one DCGM hostengine per node can hold the GPU's profiling counters.
-  ## If another DCGM instance on the node already holds them, an exporter that asks for the profiling fields
-  ## does not just lose those fields: it fails to start, and the node reports no GPU metrics at all. That is
-  ## the case on an AKS managed GPU pool (--enable-managed-gpu), which runs AKS's own exporter, and it can be
-  ## on any platform that runs a second DCGM exporter. `auto` therefore leaves the fields out on AKS.
-  ## Set `enabled` when nothing else on the nodes runs DCGM, for example a cluster whose GPU node pools are
-  ## all driver-only or bring-your-own-driver. Do not set `enabled` on nodes that already run another DCGM
-  ## exporter. true and false are accepted as enabled and disabled. That scrape is off for `enabled` and
-  ## `disabled`.
-  profiling: auto
+  ## Where the DCGM_FI_PROF_* (profiling) fields come from. A boolean.
+  ##   false  this chart's exporter asks DCGM for them (default)
+  ##   true   this chart's exporter leaves them out, and the agent scrapes the DCGM exporter that runs on
+  ##          the host for its profiling fields: on an AKS managed GPU pool, the nodes labelled
+  ##          kubernetes.azure.com/dcgm-exporter=enabled, port 19400
+  ## Set it to true on a cluster whose GPU pools are AKS managed GPU pools (--enable-managed-gpu). On GPUs
+  ## older than Hopper only one DCGM hostengine per node can hold the GPU's profiling counters, and a
+  ## managed pool already runs AKS's exporter, which holds them. An exporter that asks for the profiling
+  ## fields there does not just lose them: it fails to start, and the node reports no GPU metrics at all.
+  ## Leave it false for driver-only and bring-your-own-driver GPU pools and for everything else. It is not
+  ## tied to a platform: with true, a cluster that has no such host exporter reports no profiling fields.
+  profiling: false
   name:
   image:
     repository: dcgm-exporter

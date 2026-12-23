@@ -694,36 +694,37 @@ helm upgrade --install nvdp nvdp/nvidia-device-plugin -n nvidia-device-plugin --
 
 If the pool has a taint of its own, add a matching toleration. The chart's defaults tolerate only `nvidia.com/gpu`.
 
-On a managed pool the exporter runs next to AKS's own. The agent also scrapes AKS's exporter, for its
-profiling fields only (see below); everything else comes from this chart's exporter, so each GPU is reported
-once. Managed pools carry the extra label `kubernetes.azure.com/dcgm-exporter=enabled`, which the profiling
-scrape uses to find them.
+On a managed pool the exporter runs next to AKS's own. With `dcgmExporter.profiling: true` the agent
+also scrapes AKS's exporter, for its profiling fields only (see below); everything else comes from this chart's
+exporter, so each GPU is reported once. Managed pools carry the extra label
+`kubernetes.azure.com/dcgm-exporter=enabled`, which the profiling scrape uses to find them.
 
 **Profiling (`DCGM_FI_PROF_*`) fields.** On GPUs older than Hopper, only one DCGM hostengine per node can hold
 the GPU's profiling counters. On a managed pool, AKS's exporter embeds its own hostengine and takes them at
 boot. A second exporter that asks for them does not lose just those fields: it fails to start with
 `The third-party Profiling module returned an unrecoverable error`, and the node reports no GPU metrics at all.
-`dcgmExporter.profiling` controls whether this chart's exporter asks for them:
+`dcgmExporter.profiling` (`true` or `false`, default `false`) decides where the profiling fields come from:
 
-| `dcgmExporter.profiling` | Profiling fields requested |
+| `dcgmExporter.profiling` | Profiling fields |
 |---|---|
-| `auto` (default) | on every platform except AKS; on AKS the agent takes them from AKS's own exporter on managed pools |
-| `enabled` | always |
-| `disabled` | never |
+| `false` (default) | this chart's exporter asks for them; the agent scrapes nothing extra |
+| `true` | this chart's exporter leaves them out; the agent takes them from the exporter that runs on the host (on AKS managed pools, AKS's own) |
 
-On AKS, `auto` leaves them out. It cannot tell a managed pool from a driver-only one, because `k8sMode` is a
-cluster-wide value and one field list goes to every node. So:
+The flag is cluster-wide, because `k8sMode` is a cluster-wide value and one field list goes to every node. So:
 
-- **A cluster whose GPU pools are all driver-only or bring-your-own-driver:** set `dcgmExporter.profiling: enabled`.
-  Nothing competes for the counters there, and the exporter collects all eight profiling fields.
-- **A cluster with managed GPU pools:** keep `auto`. With `auto` on AKS the agent scrapes AKS's own exporter on
-  port 19400, on each managed node, and keeps only its five profiling fields (`DCGM_FI_PROF_GR_ENGINE_ACTIVE`,
-  `DRAM_ACTIVE`, `PIPE_TENSOR_ACTIVE`, `PCIE_TX_BYTES` and `PCIE_RX_BYTES`), because this chart's exporter cannot
-  collect them there. Those series carry no pod, namespace or container labels, since AKS's exporter does not run
-  in Kubernetes mode, and which fields exist follows the node image, which AKS controls. Do not set `enabled`
-  here: the exporter would fail to start on those nodes.
-- **Driver-only and bring-your-own-driver nodes need nothing extra:** the scrape looks for the managed-pool label
-  and finds no node, so it reports nothing there.
+- **A cluster with managed GPU pools:** set `dcgmExporter.profiling: true`. The agent then scrapes AKS's
+  own exporter on port 19400, on each managed node, and keeps only its five profiling fields
+  (`DCGM_FI_PROF_GR_ENGINE_ACTIVE`, `DRAM_ACTIVE`, `PIPE_TENSOR_ACTIVE`, `PCIE_TX_BYTES` and `PCIE_RX_BYTES`),
+  because this chart's exporter cannot collect them there. Those series carry no pod, namespace or container
+  labels, since AKS's exporter does not run in Kubernetes mode, and which fields exist follows the node image,
+  which AKS controls. Leave the flag off on these nodes and the exporter fails to start.
+- **A cluster whose GPU pools are all driver-only or bring-your-own-driver:** leave it `false`. Nothing competes
+  for the counters there, and the exporter collects all eight profiling fields.
+- **A cluster with no GPU nodes, and every platform other than AKS:** leave it `false`. The flag is not tied to a
+  platform: with `true` and no host exporter, the profiling fields are left out and nothing replaces them. With it
+  off the chart adds no extra scrape to the agent.
+- **Managed pools together with driver-only or bring-your-own-driver pools:** not covered by one flag. With it on,
+  the other pools lose their profiling fields; with it off, the exporter fails to start on the managed pool.
 
 Every other field is collected either way, and the three `DCGM_EXP_*` health fields are kept, because the
 exporter computes them itself.
@@ -763,7 +764,6 @@ metadata, which the operator copies to the exporter pods:
 ```yaml
 # this chart's values
 dcgmExporter:
-  profiling: enabled     # optional: collect the profiling fields too (nothing else holds the counters)
   podAnnotations:
     nvidia.cdi.k8s.io/container.dcgm-exporter: "management.nvidia.com/gpu=all"
 ```

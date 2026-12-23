@@ -26,22 +26,23 @@
 #      skipped. AKS's own exporter on :19400 is scraped for its profiling fields only (see 7).
 #   4. A customer's dcgmExporter.affinity wins on every platform, and every other k8sMode
 #      renders the same affinity as before.
-#   5. DCGM_FI_PROF_* follow dcgmExporter.profiling: "auto" (the default) leaves them out on AKS
-#      only, "enabled" always requests them, "disabled" never does. A managed pool's own exporter
+#   5. DCGM_FI_PROF_* follow dcgmExporter.profiling, a boolean that is false by default: false
+#      requests them (on every platform), true leaves them out. A managed pool's own exporter
 #      holds the GPU's profiling counters, and a second DCGM hostengine that asks for them fails
-#      to start, so the AKS default must stay off; driver-only and bring-your-own-driver clusters
-#      opt in with "enabled". The rest of the field list is untouched in every case, a boolean is
-#      accepted (Helm's `default` would turn false into "auto"), and anything else fails the
-#      render instead of silently doing something unintended.
+#      to start, so a cluster of managed pools sets it to true; driver-only and
+#      bring-your-own-driver clusters leave it false. The flag is not tied to a platform, the rest
+#      of the field list is untouched in either case, and anything that is not true or false
+#      fails the render instead of silently doing something unintended.
 #   6. dcgmExporter.podAnnotations reach the DcgmExporter CR's metadata (the CRD has no
 #      pod-annotation field; the operator copies them to the pods) and follow the chart's
 #      root-with-component-override rule.
 #
-#   7. On AKS with profiling left at "auto", the agent scrapes AKS's own exporter on its own
-#      node, managed pools only, and keeps ONLY the DCGM_FI_PROF_* fields that this chart's
-#      exporter leaves out. Anything else it serves is also served by ours, so keeping it would
-#      report each of those series twice. The scrape is off for "enabled" (ours serves them),
-#      for "disabled", off AKS, and when the exporter is disabled. It must not stamp this
+#   7. With profiling=true (and the exporter enabled) the agent scrapes the exporter that runs
+#      on the host, AKS's own on managed pools, on its own node, and keeps ONLY the
+#      DCGM_FI_PROF_* fields that this chart's exporter leaves out. Anything else it serves is
+#      also served by ours, so keeping it would report each of those series twice. The scrape
+#      is off by default, for profiling=false, and when the exporter is disabled, so a cluster
+#      without managed GPU pools gets no extra pipeline in its agent. It must not stamp this
 #      chart's exporter image tag on series it did not produce.
 #
 # Assertions run on the parsed otelConfig and on the DcgmExporter CR (PyYAML), not on rendered
@@ -110,17 +111,14 @@ render AKS "${TMP_DIR}/ann-root.yaml" --set podAnnotations.team=observability
 render AKS "${TMP_DIR}/ann-override.yaml" --set podAnnotations.team=observability \
     --set dcgmExporter.podAnnotations.only=this
 render AKS "${TMP_DIR}/ann-empty.yaml" -f "${TMP_DIR}/empty-annotations.yaml"
-for mode in AKS EKS; do
-    for value in enabled disabled; do
-        render "$mode" "${TMP_DIR}/${mode}-prof-${value}.yaml" --set "dcgmExporter.profiling=${value}"
-    done
-done
-render AKS "${TMP_DIR}/aks-prof-true.yaml" --set dcgmExporter.profiling=true
-render AKS "${TMP_DIR}/aks-prof-false.yaml" --set dcgmExporter.profiling=false
+render AKS "${TMP_DIR}/aks-prof-on.yaml" --set dcgmExporter.profiling=true
+render AKS "${TMP_DIR}/aks-prof-off.yaml" --set dcgmExporter.profiling=false
 render AKS "${TMP_DIR}/aks-prof-null.yaml" --set dcgmExporter.profiling=null
-render EKS "${TMP_DIR}/eks-prof-false.yaml" --set dcgmExporter.profiling=false
-# Invalid values must fail the render, with a message that names the allowed values.
-for bad in bogus Enabled 1; do
+render EKS "${TMP_DIR}/eks-prof-on.yaml" --set dcgmExporter.profiling=true
+render AKS "${TMP_DIR}/aks-prof-on-exporter-off.yaml" --set dcgmExporter.profiling=true --set dcgmExporter.enabled=false
+# Anything that is not true or false must fail the render, with a message that names the flag.
+# That includes the values the flag had before it was a boolean.
+for bad in bogus auto enabled disabled 1; do
     if "$HELM" template "$CHART_DIR" --set region=us-west-2 --set clusterName=test-cluster \
         --set otelContainerInsights.enabled=true --set k8sMode=AKS \
         --set roleArn=arn:aws:iam::111122223333:role/test --set dcgmExporter.enabled=true \
@@ -129,6 +127,14 @@ for bad in bogus Enabled 1; do
         exit 1
     fi
 done
+# A string "true" is not a boolean either.
+if "$HELM" template "$CHART_DIR" --set region=us-west-2 --set clusterName=test-cluster \
+    --set otelContainerInsights.enabled=true --set k8sMode=AKS \
+    --set roleArn=arn:aws:iam::111122223333:role/test --set dcgmExporter.enabled=true \
+    --set-string "dcgmExporter.profiling=true" > /dev/null 2> "${TMP_DIR}/invalid-string-true.err"; then
+    echo "FAIL: dcgmExporter.profiling as the string \"true\" rendered; it must be rejected" >&2
+    exit 1
+fi
 
 python3 - "${TMP_DIR}" <<'PY'
 import sys
@@ -231,8 +237,8 @@ check("our exporter's pipeline is unchanged by the host scrape (still one in-clu
       pipeline.get("receivers") == [RECEIVER])
 
 aks_fields = fields(cr)
-check("profiling fields (DCGM_FI_PROF_*) are dropped on AKS",
-      not any(f.startswith("DCGM_FI_PROF_") for f in aks_fields))
+check("profiling fields (DCGM_FI_PROF_*) are requested by default, as on every platform",
+      sum(f.startswith("DCGM_FI_PROF_") for f in aks_fields) == 8)
 check("the three DCGM_EXP_* fields stay (computed by the exporter, not the profiling module)",
       {f for f in aks_fields if f.startswith("DCGM_EXP_")} ==
       {"DCGM_EXP_XID_ERRORS_COUNT", "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_EXP_GPU_HEALTH_STATUS"})
@@ -256,9 +262,7 @@ check("affinity excludes Fargate (eks.amazonaws.com/compute-type NotIn [fargate]
 check("affinity has no AKS accelerator labels", NEW_LABEL not in eks_exprs and OLD_LABEL not in eks_exprs)
 eks_fields = fields(cr_eks)
 check("all 8 profiling fields are requested", sum(f.startswith("DCGM_FI_PROF_") for f in eks_fields) == 8)
-check("AKS differs from EKS by exactly the profiling fields",
-      set(eks_fields) - set(aks_fields) == {f for f in eks_fields if f.startswith("DCGM_FI_PROF_")}
-      and set(aks_fields) <= set(eks_fields))
+check("AKS requests exactly the same fields as EKS by default", aks_fields == eks_fields)
 cfg_eks, raw_eks = agent_otel("eks")
 check("no AKS host scrape appears in EKS mode", "19400" not in raw_eks and "dcgm_host" not in raw_eks)
 
@@ -315,35 +319,32 @@ EXP = {"DCGM_EXP_XID_ERRORS_COUNT", "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_EXP_GPU
 prof = lambda fs: [f for f in fs if f.startswith("DCGM_FI_PROF_")]
 no_prof_eks = [f for f in eks_fields if not f.startswith("DCGM_FI_PROF_")]
 
-aks_on = fields(dcgm_cr("AKS-prof-enabled"))
-check("AKS + enabled requests all 8 profiling fields", len(prof(aks_on)) == 8)
-check("AKS + enabled requests exactly the same fields as EKS", aks_on == eks_fields)
-check("AKS + enabled keeps the AKS affinity (the switch changes fields, not placement)",
-      affinity(dcgm_cr("AKS-prof-enabled")) == affinity(cr))
-check("AKS + disabled requests no profiling fields", prof(fields(dcgm_cr("AKS-prof-disabled"))) == [])
-check("AKS + auto is the same as disabled (the default stays safe)", aks_fields == fields(dcgm_cr("AKS-prof-disabled")))
+aks_on = fields(dcgm_cr("aks-prof-on"))
+check("AKS + true requests no profiling fields", prof(aks_on) == [])
+check("AKS + true is the default minus exactly the profiling fields", aks_on == no_prof_eks)
+check("AKS + true keeps the AKS affinity (the switch changes fields, not placement)",
+      affinity(dcgm_cr("aks-prof-on")) == affinity(cr))
+check("AKS + false is the same as the default", fields(dcgm_cr("aks-prof-off")) == aks_fields)
+check("AKS + null is the same as the default", fields(dcgm_cr("aks-prof-null")) == aks_fields)
+eks_on = fields(dcgm_cr("eks-prof-on"))
+check("EKS + true requests no profiling fields (the flag is not tied to a platform)", prof(eks_on) == [])
+check("EKS + true is EKS minus exactly the profiling fields", eks_on == no_prof_eks)
+check("the flag does not change the EKS affinity", affinity(dcgm_cr("eks-prof-on")) == affinity(cr_eks))
 
-check("EKS + enabled is the same as auto (nothing changes off AKS)", fields(dcgm_cr("EKS-prof-enabled")) == eks_fields)
-eks_off = fields(dcgm_cr("EKS-prof-disabled"))
-check("EKS + disabled requests no profiling fields", prof(eks_off) == [])
-check("EKS + disabled is EKS minus exactly the profiling fields", eks_off == no_prof_eks)
-check("disabling profiling does not change the EKS affinity", affinity(dcgm_cr("EKS-prof-disabled")) == affinity(cr_eks))
-
-for name in ("AKS-prof-enabled", "AKS-prof-disabled", "EKS-prof-enabled", "EKS-prof-disabled"):
+for name in ("aks-prof-on", "aks-prof-off", "eks-prof-on"):
     check(f"{name}: the three DCGM_EXP_* fields are kept", EXP <= set(fields(dcgm_cr(name))))
     check(f"{name}: the driver version label is kept", "DCGM_FI_DRIVER_VERSION" in fields(dcgm_cr(name)))
 
-check("boolean true means enabled", fields(dcgm_cr("aks-prof-true")) == aks_on)
-check("boolean false means disabled, not auto (EKS would still request them under auto)",
-      prof(fields(dcgm_cr("eks-prof-false"))) == [] and prof(fields(dcgm_cr("aks-prof-false"))) == [])
-check("null means auto", fields(dcgm_cr("aks-prof-null")) == aks_fields)
-for bad in ("bogus", "Enabled", "1"):
+for bad in ("bogus", "auto", "enabled", "disabled", "1", "string-true"):
     err = open(f"{TMP}/invalid-{bad}.err").read()
-    check(f"profiling={bad} is rejected with a message naming the allowed values",
-          "dcgmExporter.profiling must be auto, enabled or disabled" in err and bad in err)
+    check(f"profiling={bad} is rejected with a message naming the flag",
+          "dcgmExporter.profiling must be true or false" in err)
 
 # --- the profiling-only scrape of AKS's own exporter --------------------------------
-print(f"\n{YELLOW}[AKS profiling scrape: k8sMode=AKS, profiling=auto]{RESET}")
+print(f"\n{YELLOW}[host profiling scrape: dcgmExporter.profiling=true]{RESET}")
+cfg, raw = agent_otel("aks-prof-on")
+cr = dcgm_cr("aks-prof-on")
+pipeline = ((cfg.get("service") or {}).get("pipelines") or {}).get(PIPELINE) or {}
 HOST_RECEIVER = "prometheus/cw_k8s_ci_v0_dcgm_host"
 HOST_PIPELINE = "metrics/cw_k8s_ci_v0_dcgm_host"
 HOST_FILTER = "filter/cw_k8s_ci_v0_dcgm_host"
@@ -400,7 +401,7 @@ if m:
     check("the families our exporter also serves are dropped, so nothing is reported twice",
           not any(rx.match(n) for n in ("DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_TEMP")))
     check("a kept field is never one our own exporter requests on AKS",
-          not set(kept) & set(aks_fields))
+          not set(kept) & set(aks_on))
 
 scope_stm = "\n".join(((cfg.get("processors") or {}).get(HOST_SCOPE) or {}).get("metric_statements", [{}])[0].get("statements") or [])
 check("the scope names the dcgm-exporter project", 'set(scope.name, "github.com/NVIDIA/dcgm-exporter")' in scope_stm)
@@ -415,18 +416,20 @@ check("the other three AKS profiling fields already have units",
       all(f'name == "{n}"' in units for n in ("DCGM_FI_PROF_PIPE_TENSOR_ACTIVE", "DCGM_FI_PROF_PCIE_TX_BYTES", "DCGM_FI_PROF_PCIE_RX_BYTES")))
 
 # Off everywhere else: no receiver, job, filter, scope, pipeline, port or unit rule.
-print(f"\n{YELLOW}[AKS profiling scrape is off everywhere else]{RESET}")
+print(f"\n{YELLOW}[host profiling scrape is off unless dcgmExporter.profiling=true]{RESET}")
 OFF_TOKENS = ("dcgm_host", "dcgm-host", "19400", "GR_ENGINE_ACTIVE", "DRAM_ACTIVE")
-for label, name in (("AKS + profiling=enabled (ours serves them)", "AKS-prof-enabled"),
-                    ("AKS + profiling=disabled (none asked for)", "AKS-prof-disabled"),
-                    ("AKS + boolean true", "aks-prof-true"),
-                    ("AKS + boolean false", "aks-prof-false"),
+for label, name in (("AKS, defaults", "aks"),
+                    ("AKS + profiling=false", "aks-prof-off"),
+                    ("AKS + profiling=null", "aks-prof-null"),
+                    ("AKS + profiling=true but dcgmExporter disabled", "aks-prof-on-exporter-off"),
                     ("AKS + dcgmExporter disabled", "aks-off"),
-                    ("EKS", "eks"), ("EKS + profiling=disabled", "EKS-prof-disabled"),
-                    ("ROSA", "rosa"), ("K8S", "k8s"), ("GKE", "gke")):
+                    ("EKS", "eks"), ("ROSA", "rosa"), ("K8S", "k8s"), ("GKE", "gke")):
     c, r = agent_otel(name)
     present = [t for t in OFF_TOKENS if t in r]
     check(f"{label}: no host scrape, filter, scope or unit rule", c and not present)
+c_eks_on, r_eks_on = agent_otel("eks-prof-on")
+check("EKS + true renders the same scrape (the flag is not tied to a platform)",
+      "dcgm_host" in r_eks_on and "19400" in r_eks_on)
 
 print(f"\n{YELLOW}=== Summary ==={RESET}")
 if failed:
