@@ -340,7 +340,7 @@ import json
 CONTROLLER_PIPELINES = {'metrics/cw_k8s_ci_v0_karpenter', 'metrics/cw_k8s_ci_v0_keda',
                         'metrics/cw_k8s_ci_v0_kserve_controlplane', 'metrics/cw_k8s_ci_v0_knative_controlplane'}
 rendered = {n for a in cfg for n in cfg[a]['service']['pipelines']}
-DEVICE_PIPELINES = {'metrics/cw_k8s_ci_v0_dcgm', 'metrics/cw_k8s_ci_v0_neuron', 'metrics/cw_k8s_ci_v0_efa'}
+DEVICE_PIPELINES = {'metrics/cw_k8s_ci_v0_dcgm', 'metrics/cw_k8s_ci_v0_neuron', 'metrics/cw_k8s_ci_v0_efa', 'metrics/cw_k8s_ci_v0_tpu'}
 NS_STEPS = ('$METRICS_NS', '$LOGS_NS', '$DEVICE_NS')
 assert CONTROLLER_PIPELINES | DEVICE_PIPELINES | {'metrics/cw_k8s_ci_v0_vllm', 'metrics/cw_k8s_ci_v0_knative_dataplane'} <= rendered, rendered
 assert pipelines_with('$NODE', '$DEVICE_NS') == sorted(DEVICE_PIPELINES), pipelines_with('$NODE', '$DEVICE_NS')
@@ -374,6 +374,7 @@ for agent in cfg:
                        if not x.startswith('filter/') and x not in NS_STEPS and 'k8s.namespace.name' in json.dumps(c['processors'][x])]
             assert procs.index(want) > max(setters, default=-1), (agent, name, procs)
 " --set dcgmExporter.enabled=true --set neuronMonitor.enabled=true \
+    --set k8sMode=GKE --set roleArn=arn:aws:iam::123456789012:role/test \
     --set otelPrometheusMonitor.enabled=true \
     --set otelContainerInsights.solutions.vllm.enabled=true \
     --set otelContainerInsights.solutions.kserve.controlPlane.enabled=true \

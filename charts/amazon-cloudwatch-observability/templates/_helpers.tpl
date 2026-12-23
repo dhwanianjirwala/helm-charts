@@ -711,6 +711,14 @@ unquoted, so that the caller can hash the same text that it writes.
 Compute scrape_timeout: use metricResolution if it's less than 10s, otherwise 10s.
 Validates metricResolution is in "<N>s" format.
 */}}
+{{/*
+True when the GKE TPU metrics pipeline should render: GKE only, and the global
+solutions switch and solutions.tpu are both on. Returns "true" or empty.
+*/}}
+{{- define "otel-container-insights.tpuEnabled" -}}
+{{- if and (eq .Values.k8sMode "GKE") .Values.otelContainerInsights.solutions.enabled .Values.otelContainerInsights.solutions.tpu.enabled -}}true{{- end -}}
+{{- end -}}
+
 {{- define "otel-container-insights.scrapeTimeout" -}}
 {{- $raw := .Values.otelContainerInsights.metricResolution -}}
 {{- if not (hasSuffix "s" $raw) -}}

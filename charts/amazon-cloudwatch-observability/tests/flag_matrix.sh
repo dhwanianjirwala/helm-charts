@@ -181,6 +181,52 @@ run_case 8 true true true "ok" \
     ""
 
 # ──────────────────────────────────────────────────────────────────────────
+# GKE TPU solution: gated by k8sMode=GKE, otelContainerInsights.enabled and
+# otelContainerInsights.solutions.tpu.enabled. The 8 states above render with the
+# default k8sMode, so they also show a default render carries no TPU config.
+# tests/tpu_pipeline_shape.sh covers the shape of the pipeline itself.
+# ──────────────────────────────────────────────────────────────────────────
+TPU_PIPELINE="metrics/cw_k8s_ci_v0_tpu"
+
+# run_tpu_case <label> <expect: present|absent> <extra helm args...>
+run_tpu_case() {
+    local label="$1" expect="$2"
+    shift 2
+    printf "\n${Y}[TPU]${N} %s\n" "$label"
+    local output
+    if ! output=$(helm template "$CHART_DIR" \
+        --set region=us-west-2 --set clusterName=test-cluster --set otlp.enabled=false \
+        --set roleArn=arn:aws:iam::123456789012:role/test "$@" 2>&1); then
+        echo -e "  ${R}FAIL${N}: helm template failed unexpectedly"
+        echo "$output" | tail -5 | sed 's/^/    /'
+        fail_count=$((fail_count + 1))
+        return
+    fi
+    local found=absent
+    grep -q "$TPU_PIPELINE" <<< "$output" && found=present
+    if [[ "$found" == "$expect" ]]; then
+        echo -e "  ${G}PASS${N}: TPU pipeline $found"
+        pass_count=$((pass_count + 1))
+    else
+        echo -e "  ${R}FAIL${N}: expected TPU pipeline $expect, found $found"
+        fail_count=$((fail_count + 1))
+    fi
+}
+
+run_tpu_case "GKE + Container Insights on (default tpu) — pipeline renders" present \
+    --set k8sMode=GKE --set otelContainerInsights.enabled=true
+run_tpu_case "GKE + solutions.tpu.enabled=false — no pipeline" absent \
+    --set k8sMode=GKE --set otelContainerInsights.enabled=true \
+    --set otelContainerInsights.solutions.tpu.enabled=false
+run_tpu_case "GKE + solutions.enabled=false — no pipeline" absent \
+    --set k8sMode=GKE --set otelContainerInsights.enabled=true \
+    --set otelContainerInsights.solutions.enabled=false
+run_tpu_case "GKE + Container Insights off — no pipeline" absent \
+    --set k8sMode=GKE --set otelContainerInsights.enabled=false
+run_tpu_case "Not GKE + Container Insights on — no pipeline" absent \
+    --set k8sMode=K8S --set otelContainerInsights.enabled=true
+
+# ──────────────────────────────────────────────────────────────────────────
 # Summary.
 # ──────────────────────────────────────────────────────────────────────────
 total=$((pass_count + fail_count))

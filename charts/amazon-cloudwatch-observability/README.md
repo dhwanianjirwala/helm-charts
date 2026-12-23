@@ -202,6 +202,44 @@ KubeRay sets `app.kubernetes.io/name` to `kuberay` on every Ray pod, so with
   `num-gpus: "0"` in the head's `rayStartParams` and `NVIDIA_VISIBLE_DEVICES=void` on Ray pods
   that request no GPU.
 
+## GKE TPU metrics
+
+Set under `otelContainerInsights.solutions.tpu`, on by default. It takes effect only when
+`k8sMode` is `GKE` and `otelContainerInsights.enabled` is true (and the global
+`otelContainerInsights.solutions.enabled` is not false). The agent on each node scrapes the
+TPU runtime metrics endpoint that GKE serves on port 2112 of the node; the cluster-scraper is
+not involved.
+
+Each agent discovers only its own node, through a field selector, and scrapes it only if the
+node carries the `cloud.google.com/gke-tpu-accelerator` label. On a cluster without TPU nodes
+the job finds nothing, so leaving it on costs nothing. No extra RBAC is needed: the agent
+already lists and watches nodes.
+
+### Metrics
+
+| Metric | Unit |
+|---|---|
+| `tensorcore_utilization`, `memory_bandwidth_utilization`, `duty_cycle` | `%` (0 to 100) |
+| `memory_used`, `memory_total` | `By` |
+
+Each also has a `_node` variant for the node as a whole. Metrics keep the names GKE reports,
+and every other series on the endpoint is dropped.
+
+### Pod attribution
+
+Series reported for a TPU in use carry the pod, namespace and container that use it, as
+`k8s.pod.name`, `k8s.namespace.name` and `k8s.container.name` on the resource, and as `pod`,
+`namespace` and `container` on the datapoint. Series for an idle TPU and the `_node` series
+carry none of these. `service.name` follows the chart's [service identity](#service-identity)
+chain for the pod. The scope is `tpu-device-plugin`, with `cloudwatch.pipeline=tpu`; it has no
+version, because GKE manages the endpoint.
+
+### Filters
+
+The pipeline runs the same chart-wide steps as the [DCGM](#dcgm-metrics) pipeline, so
+[`otelFilters`](#otel-filters) apply: excluding a namespace removes the pod attribution from
+its TPU series but keeps the device series, and `metricNames` can drop individual TPU metrics.
+
 ## KServe control-plane metrics
 
 Set under `otelContainerInsights.solutions.kserve.controlPlane`, on by default. The

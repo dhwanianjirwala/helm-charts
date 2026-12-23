@@ -91,7 +91,10 @@ receivers:
                 - neuron-monitor-service:8000
   {{- end }}
 
-  {{- if and .Values.tpuMetrics.enabled (eq .Values.k8sMode "GKE")}}
+  {{- if include "otel-container-insights.tpuEnabled" . }}
+  # GKE TPU runtime metrics. GKE serves them on :2112 of every TPU node, so the node
+  # is the scrape target. The field selector (applied by the API server) limits each
+  # agent to its own node; the label keep rule makes non-TPU nodes a no-op.
   prometheus/cw_k8s_ci_v0_tpu:
     config:
       scrape_configs:
@@ -100,17 +103,16 @@ receivers:
           scrape_timeout: {{ include "otel-container-insights.scrapeTimeout" . }}
           kubernetes_sd_configs:
             - role: node
+              selectors:
+                - role: node
+                  field: metadata.name=${env:K8S_NODE_NAME}
           relabel_configs:
             - source_labels: [__meta_kubernetes_node_label_cloud_google_com_gke_tpu_accelerator]
               regex: (.+)
               action: keep
-            - source_labels: [__meta_kubernetes_node_name]
-              regex: ${env:K8S_NODE_NAME}
-              action: keep
-            - target_label: __tpu_metrics_port
-              replacement: "2112"
-            - source_labels: [__meta_kubernetes_node_address_InternalIP, __tpu_metrics_port]
-              separator: ":"
+            - source_labels: [__meta_kubernetes_node_address_InternalIP]
+              regex: (.+)
+              replacement: $${1}:2112
               target_label: __address__
   {{- end }}
 
@@ -638,6 +640,9 @@ processors:
           - set(unit, "1") where name == "DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL"
           - set(unit, "1") where name == "DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL"
           - set(unit, "1") where name == "DCGM_FI_DEV_PAGE_RETIRED_PENDING"
+          # TPU explicit mappings (GKE TPU runtime; names carry no unit suffix)
+          - set(unit, "%") where IsMatch(name, "^(tensorcore_utilization|memory_bandwidth_utilization|duty_cycle)(_node)?$")
+          - set(unit, "By") where IsMatch(name, "^memory_(used|total)(_node)?$")
           - set(unit, "1") where name == "DCGM_FI_DEV_ROW_REMAP_CORRECTABLE_TOTAL"
           - set(unit, "1") where name == "DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL"
           - set(unit, "1") where name == "DCGM_FI_DEV_ROW_REMAP_FAILED"
@@ -705,12 +710,14 @@ processors:
           - set(attributes["cloudwatch.pipeline"], "dcgm")
   {{- end }}
 
-  {{- if and .Values.tpuMetrics.enabled (eq .Values.k8sMode "GKE") }}
+  {{- if include "otel-container-insights.tpuEnabled" . }}
   transform/cw_k8s_ci_v0_set_scope_tpu:
     error_mode: ignore
     metric_statements:
       - context: scope
         statements:
+          # No scope.version: GKE manages the TPU runtime endpoint, so there is no
+          # chart- or agent-visible version to report.
           - set(scope.name, "tpu-device-plugin")
           - set(scope.schema_url, "")
           - set(attributes["cloudwatch.source"], "cloudwatch-agent")
@@ -1209,7 +1216,7 @@ processors:
           - delete_key(attributes, "container") where attributes["container"] != nil
   {{- end }}
 
-  {{- if and .Values.tpuMetrics.enabled (eq .Values.k8sMode "GKE")}}
+  {{- if include "otel-container-insights.tpuEnabled" . }}
   filter/cw_k8s_ci_v0_tpu:
     error_mode: ignore
     metrics:
@@ -1236,6 +1243,13 @@ processors:
           - set(attributes["pod"], resource.attributes["pod"]) where resource.attributes["pod"] != nil
           - set(attributes["namespace"], resource.attributes["namespace"]) where resource.attributes["namespace"] != nil
           - set(attributes["container"], resource.attributes["container"]) where resource.attributes["container"] != nil
+      # Drop the resource-level raw copies; the datapoint block above already copied
+      # them down. Must run after it -- statement groups execute in declaration order.
+      - context: resource
+        statements:
+          - delete_key(attributes, "pod") where attributes["pod"] != nil
+          - delete_key(attributes, "namespace") where attributes["namespace"] != nil
+          - delete_key(attributes, "container") where attributes["container"] != nil
   {{- end }}
 
   {{- if .Values.neuronMonitor.enabled }}
@@ -1672,15 +1686,20 @@ service:
         - otlphttp/cw_k8s_ci_v0_metrics_dest
     {{- end }}
 
-    {{- if and .Values.tpuMetrics.enabled (eq .Values.k8sMode "GKE")}}
+    {{- if include "otel-container-insights.tpuEnabled" . }}
     metrics/cw_k8s_ci_v0_tpu:
       receivers: [prometheus/cw_k8s_ci_v0_tpu]
       processors:
         - filter/cw_k8s_ci_v0_tpu
+        - transform/cw_k8s_ci_v0_drop_deprecated_semconv
+        - transform/cw_k8s_ci_v0_set_unit
         - metricstarttime/cw_k8s_ci_v0
         - transform/cw_k8s_ci_v0_set_cluster_name
         - groupbyattrs/cw_k8s_ci_v0_tpu
         - transform/cw_k8s_ci_v0_tpu_promote
+        {{- if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}
+        - transform/cw_k8s_ci_v0_device_namespaces
+        {{- end }}
         - k8sattributes/cw_k8s_ci_v0_pod
         - transform/cw_k8s_ci_v0_set_node_name
         - transform/cw_k8s_ci_v0_promote_node_name
@@ -1690,7 +1709,15 @@ service:
         - transform/cw_k8s_ci_v0_clear_schema_url
         - transform/cw_k8s_ci_v0_set_cloud_resource_id
         - transform/cw_k8s_ci_v0_set_workload
+        - transform/cw_k8s_ci_v0_service_identity
+        - transform/cw_k8s_ci_v0_pod_topology
+        {{- if include "otel-container-insights.metricsLabelFilterEnabled" . }}
+        - transform/cw_k8s_ci_v0_metrics_labels
+        {{- end }}
         - awsattributelimit/cw_k8s_ci_v0
+        {{- if include "otel-container-insights.metricNamesFilterEnabled" . }}
+        - filter/cw_k8s_ci_v0_metric_names
+        {{- end }}
         - batch/cw_k8s_ci_v0_metrics_dest
       exporters:
         - otlphttp/cw_k8s_ci_v0_metrics_dest

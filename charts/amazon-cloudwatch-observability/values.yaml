@@ -1454,6 +1454,13 @@ otelContainerInsights:
     ## metrics. See the chart README.
     ray:
       enabled: true
+    ## Google Cloud TPU (GKE) — TPU runtime metrics (utilization, memory, duty cycle)
+    ## scraped from the endpoint GKE serves on :2112 of every TPU node, attributed to
+    ## the pod using the TPU. Each agent scrapes only its own node, and only nodes
+    ## labelled cloud.google.com/gke-tpu-accelerator, so it does nothing without TPUs.
+    ## Only takes effect when k8sMode is GKE. See the chart README.
+    tpu:
+      enabled: true
     ## KServe — operator health from the kserve-controller-manager, via its
     ## kube-rbac-proxy on :8443. Scraped by the cluster-scraper.
     kserve:
@@ -1522,14 +1529,3 @@ otelFilters:
     include: []
     exclude: []
     recommendedExclusions: true
-
-## Google Cloud TPU metrics (GKE).
-## Scrapes the TPU runtime metrics endpoint that GKE exposes on every TPU node and 
-## forwards to CloudWatch.
-## Nodes are discovered by the cloud.google.com/gke-tpu-accelerator label and each agent
-## pod only scrapes the TPU node it runs on.
-## Only takes effect when k8sMode is GKE
-## otelContainerInsights.enabled must be true (the node-level OTEL config of
-## otelContainerInsights.targetAgent receives the pipeline).
-tpuMetrics:
-  enabled: false
