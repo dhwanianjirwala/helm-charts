@@ -1021,6 +1021,7 @@ processors:
           - set(resource.attributes["k8s.node.name"], attributes["node_name"]) where attributes["node_name"] != nil
 
   {{- include "otel-shared.processor.resourcedetection" . | nindent 2 }}
+  {{- include "otel-shared.processor.resourcedetection" . | replace "resourcedetection/cw_k8s_ci_v0:" "resourcedetection/cw_k8s_ci_v0_dh:" | nindent 2 }}
 
   transform/cw_k8s_ci_v0_clear_schema_url:
     error_mode: ignore
@@ -1030,8 +1031,43 @@ processors:
           - set(resource.schema_url, "")
 
   {{- include "otel-shared.processor.k8sattributesNode" . | nindent 2 }}
+  {{- include "otel-shared.processor.k8sattributesNode" . | replace "k8sattributes/cw_k8s_ci_v0_node:" "k8sattributes/cw_k8s_ci_v0_node_dh:" | nindent 2 }}
 
   k8sattributes/cw_k8s_ci_v0_pod:
+    auth_type: serviceAccount
+    passthrough: false
+    filter:
+      node_from_env_var: K8S_NODE_NAME
+    extract:
+      metadata:
+        - k8s.pod.uid
+        - k8s.node.name
+        # Not k8s.deployment.name: see otel-shared.deploymentNameStatements.
+        - k8s.statefulset.name
+        - k8s.daemonset.name
+        - k8s.replicaset.name
+        - k8s.job.name
+        - k8s.cronjob.name
+      # The annotations and labels that transform/cw_k8s_ci_v0_service_identity
+      # and transform/cw_k8s_ci_v0_logs_service_identity read (_service-identity.tpl).
+      annotations:
+        {{- include "service-identity.extractAnnotations" . | nindent 8 }}
+      labels:
+        {{- include "otel-shared.podTemplateHashExtract" . | nindent 8 }}
+        {{- include "otel-container-insights.k8sattributesLabels" (dict "Values" .Values "from" "pod") | trim | nindent 8 }}
+        {{- with include "service-identity.extractLabels" . | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+    pod_association:
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.name
+          - from: resource_attribute
+            name: k8s.namespace.name
+
+  # A pod's topology labels (copied from its node) are its region and zone. The zone replaces a detected one,
+  # which on the cluster scraper is the scraper's own.
+  k8sattributes/cw_k8s_ci_v0_pod_dh:
     auth_type: serviceAccount
     passthrough: false
     filter:
@@ -1112,6 +1148,8 @@ processors:
           {{- end }}
 
   metricstarttime/cw_k8s_ci_v0:
+
+  metricstarttime/cw_k8s_ci_v0_dh:
 
   transform/cw_k8s_ci_v0_set_workload:
     error_mode: ignore
@@ -1205,6 +1243,37 @@ processors:
       - container
 
   transform/cw_k8s_ci_v0_dcgm_promote:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - set(attributes["k8s.pod.name"], attributes["pod"]) where attributes["pod"] != nil
+          - set(attributes["k8s.namespace.name"], attributes["namespace"]) where attributes["namespace"] != nil
+          - set(attributes["k8s.container.name"], attributes["container"]) where attributes["container"] != nil
+      - context: datapoint
+        statements:
+          # Restore raw Prometheus names to datapoint scope (groupbyattrs removed them).
+          # The resource-scope copies are deleted after this copy-back.
+          - set(attributes["pod"], resource.attributes["pod"]) where resource.attributes["pod"] != nil
+          - set(attributes["namespace"], resource.attributes["namespace"]) where resource.attributes["namespace"] != nil
+          - set(attributes["container"], resource.attributes["container"]) where resource.attributes["container"] != nil
+          # Clean up leftover datapoint attributes not needed downstream.
+          - delete_key(attributes, "Hostname") where attributes["Hostname"] != nil
+          - delete_key(attributes, "pci_bus_id") where attributes["pci_bus_id"] != nil
+      # Drop the resource-level raw copies; the datapoint block above already copied
+      # them down. Must run after it — statement groups execute in declaration order.
+      - context: resource
+        statements:
+          - delete_key(attributes, "pod") where attributes["pod"] != nil
+          - delete_key(attributes, "namespace") where attributes["namespace"] != nil
+          - delete_key(attributes, "container") where attributes["container"] != nil
+  groupbyattrs/cw_k8s_ci_v0_dcgm_dh:
+    keys:
+      - pod
+      - namespace
+      - container
+
+  transform/cw_k8s_ci_v0_dcgm_promote_dh:
     error_mode: ignore
     metric_statements:
       - context: resource
@@ -1627,7 +1696,7 @@ service:
     {{- if include "dcgm-exporter.hostProfiling" . }}
     metrics/cw_k8s_ci_v0_dcgm_host:
       receivers: [prometheus/cw_k8s_ci_v0_dcgm_host]
-      processors: [filter/cw_k8s_ci_v0_scrape_metadata, filter/cw_k8s_ci_v0_dcgm_host, transform/cw_k8s_ci_v0_drop_deprecated_semconv, transform/cw_k8s_ci_v0_set_unit, metricstarttime/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_cluster_name, groupbyattrs/cw_k8s_ci_v0_dcgm, transform/cw_k8s_ci_v0_dcgm_promote, {{ if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}transform/cw_k8s_ci_v0_device_namespaces, {{ end }}k8sattributes/cw_k8s_ci_v0_pod, transform/cw_k8s_ci_v0_set_node_name, transform/cw_k8s_ci_v0_promote_node_name, k8sattributes/cw_k8s_ci_v0_node, resourcedetection/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_scope_dcgm_host, transform/cw_k8s_ci_v0_clear_schema_url, transform/cw_k8s_ci_v0_set_cloud_resource_id, transform/cw_k8s_ci_v0_set_workload, transform/cw_k8s_ci_v0_service_identity, transform/cw_k8s_ci_v0_pod_topology, {{ if include "otel-container-insights.metricsLabelFilterEnabled" . }}transform/cw_k8s_ci_v0_metrics_labels, {{ end }}awsattributelimit/cw_k8s_ci_v0, {{ if include "otel-container-insights.metricNamesFilterEnabled" . }}filter/cw_k8s_ci_v0_metric_names, {{ end }}batch/cw_k8s_ci_v0_metrics_dest]
+      processors: [filter/cw_k8s_ci_v0_scrape_metadata, filter/cw_k8s_ci_v0_dcgm_host, transform/cw_k8s_ci_v0_drop_deprecated_semconv, transform/cw_k8s_ci_v0_set_unit, metricstarttime/cw_k8s_ci_v0_dh, transform/cw_k8s_ci_v0_set_cluster_name, groupbyattrs/cw_k8s_ci_v0_dcgm_dh, transform/cw_k8s_ci_v0_dcgm_promote_dh, {{ if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}transform/cw_k8s_ci_v0_device_namespaces, {{ end }}k8sattributes/cw_k8s_ci_v0_pod_dh, transform/cw_k8s_ci_v0_set_node_name, transform/cw_k8s_ci_v0_promote_node_name, k8sattributes/cw_k8s_ci_v0_node_dh, resourcedetection/cw_k8s_ci_v0_dh, transform/cw_k8s_ci_v0_set_scope_dcgm_host, transform/cw_k8s_ci_v0_clear_schema_url, transform/cw_k8s_ci_v0_set_cloud_resource_id, transform/cw_k8s_ci_v0_set_workload, transform/cw_k8s_ci_v0_service_identity, transform/cw_k8s_ci_v0_pod_topology, {{ if include "otel-container-insights.metricsLabelFilterEnabled" . }}transform/cw_k8s_ci_v0_metrics_labels, {{ end }}awsattributelimit/cw_k8s_ci_v0, {{ if include "otel-container-insights.metricNamesFilterEnabled" . }}filter/cw_k8s_ci_v0_metric_names, {{ end }}batch/cw_k8s_ci_v0_metrics_dest]
       exporters:
         - otlphttp/cw_k8s_ci_v0_metrics_dest
     {{- end }}
