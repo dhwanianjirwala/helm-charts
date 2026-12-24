@@ -14,6 +14,10 @@ otelContainerInsights.logs.enabled is true.
 resourcedetection/cw_k8s_ci_v0:
   {{- if eq .Values.k8sMode "AKS" }}
   detectors: [aks, azure]
+  # Azure's metadata service (IMDS) throttles bursts with HTTP 429. The aks and azure
+  # detectors then return nothing, with a debug-level log only, and detection otherwise
+  # runs once at start. Re-running it lets an instance that got nothing recover.
+  refresh_interval: 60s
   aks:
     resource_attributes:
       cloud.platform: { enabled: true }
