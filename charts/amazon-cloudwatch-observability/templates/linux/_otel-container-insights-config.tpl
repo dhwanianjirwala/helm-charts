@@ -110,9 +110,13 @@ receivers:
             - source_labels: [__meta_kubernetes_node_label_cloud_google_com_gke_tpu_accelerator]
               regex: (.+)
               action: keep
-            - source_labels: [__meta_kubernetes_node_address_InternalIP]
-              regex: (.+)
-              replacement: $${1}:2112
+            # No `$` in the replacement: the agent and the collector each unescape `$$`, so a
+            # `$1` or `${1}` capture reference here reaches the collector as an environment
+            # variable reference and the agent fails to start.
+            - target_label: __tpu_metrics_port
+              replacement: "2112"
+            - source_labels: [__meta_kubernetes_node_address_InternalIP, __tpu_metrics_port]
+              separator: ":"
               target_label: __address__
   {{- end }}
 

@@ -225,6 +225,9 @@ already lists and watches nodes.
 Each also has a `_node` variant for the node as a whole. Metrics keep the names GKE reports,
 and every other series on the endpoint is dropped.
 
+A node whose TPUs no pod holds (an idle node) serves only `tensorcore_utilization_node` and
+`memory_bandwidth_utilization_node`. All ten metrics appear once a pod uses the node's TPUs.
+
 ### Pod attribution
 
 Series reported for a TPU in use carry the pod, namespace and container that use it, as

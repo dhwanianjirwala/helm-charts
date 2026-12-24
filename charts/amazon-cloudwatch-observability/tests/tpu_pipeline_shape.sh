@@ -140,9 +140,14 @@ check("keeps only nodes with the gke-tpu-accelerator label",
 check("no relabel rule on the node name (the selector does that)",
       not any("__meta_kubernetes_node_name" in (r.get("source_labels") or []) for r in relabels))
 check("scrape target is <InternalIP>:2112",
-      any(r.get("source_labels") == ["__meta_kubernetes_node_address_InternalIP"] and
-          r.get("target_label") == "__address__" and
-          r.get("replacement") == "$${1}:2112" for r in relabels))
+      any(r.get("target_label") == "__tpu_metrics_port" and r.get("replacement") == "2112" for r in relabels) and
+      any(r.get("source_labels") == ["__meta_kubernetes_node_address_InternalIP", "__tpu_metrics_port"] and
+          r.get("separator") == ":" and r.get("target_label") == "__address__" for r in relabels))
+# The agent and the collector each unescape `$$`, so a capture reference such as $1 or ${1} in a relabel
+# replacement reaches the collector as an environment variable reference and the agent fails to start
+# ("environment variable \"1\" has invalid name"). Seen on a real GKE cluster.
+check("no `$` in the receiver's relabel replacements",
+      not any("$" in str(r.get("replacement", "")) for r in relabels))
 check("job uses the shared metricResolution", bool(scrape.get("scrape_interval")))
 check("job sets a scrape timeout", bool(scrape.get("scrape_timeout")))
 
