@@ -340,8 +340,8 @@ var dcgmExporterGVR = schema.GroupVersionResource{
 
 // validateAKSDcgmExporter checks the DcgmExporter resource on AKS. It must select NVIDIA GPU nodes by
 // the AKS accelerator label: the chart's EC2 instance-type allowlist matches no AKS node, so with it the
-// exporter never schedules on any AKS GPU pool. With profiling left at its default (auto) it must also
-// not ask for the DCGM_FI_PROF_* fields, which make the exporter fail to start next to AKS's own
+// exporter never schedules on any AKS GPU pool. The scenario sets dcgmExporter.profiling to true, so it must
+// also not ask for the DCGM_FI_PROF_* fields, which make the exporter fail to start next to AKS's own
 // exporter on a managed GPU pool.
 func validateAKSDcgmExporter(t *testing.T, client dynamic.Interface) {
 	exporter, err := client.Resource(dcgmExporterGVR).Namespace(minikube.Namespace).Get(
@@ -382,7 +382,7 @@ func assertAKSDcgmExporterSpec(t *testing.T, exporter *unstructured.Unstructured
 	hasExporterField := false
 	for _, line := range strings.Split(metricsConfig, "\n") {
 		assert.False(t, strings.HasPrefix(line, "DCGM_FI_PROF_"),
-			"profiling is off by default on AKS, but the field list requests: %s", line)
+			"dcgmExporter.profiling is true, but the field list requests: %s", line)
 		if strings.HasPrefix(line, "DCGM_EXP_") {
 			hasExporterField = true
 		}

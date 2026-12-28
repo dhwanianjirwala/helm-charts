@@ -12,3 +12,7 @@ otelContainerInsights:
   enabled: true
   logs:
     enabled: true
+# Model a cluster of AKS managed GPU pools: this chart's DCGM exporter leaves the DCGM_FI_PROF_* fields out and the
+# agent scrapes AKS's own exporter for them (the DcgmExporter and DcgmHostProfilingScrape checks).
+dcgmExporter:
+  profiling: true
