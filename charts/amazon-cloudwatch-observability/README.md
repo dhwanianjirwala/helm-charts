@@ -665,6 +665,13 @@ The NVIDIA DCGM exporter runs on every NVIDIA GPU node when `dcgmExporter.enable
 the default. It collects 51 DCGM fields and the driver version label. The list is
 `$metricsConfig` in `templates/linux/dcgm-exporter-daemonset.yaml`.
 
+On GKE (`k8sMode: GKE`) the exporter runs on every node with a `cloud.google.com/gke-accelerator` label,
+whatever installed the driver: GKE's managed driver, `cos-gpu-installer` or the NVIDIA GPU Operator. It mounts
+the node's driver libraries from `/home/kubernetes/bin/nvidia` and runs privileged by default; see
+`dcgmExporter.nvidiaDriverMount` and `dcgmExporter.profiling` in `values.yaml`. With the GPU Operator, turn the
+mount off and give the exporter the driver with a CDI pod annotation (`dcgmExporter.podAnnotations`). GKE
+Autopilot is not supported, because it does not allow privileged containers or `hostPath` volumes.
+
 ## Java profiling (experimental)
 
 Continuous profiling for every pod that receives Java auto-instrumentation, with the profiler

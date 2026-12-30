@@ -836,7 +836,42 @@ agent:
         enabled: false
 dcgmExporter:
   enabled: true
+  ## GKE Autopilot is not supported: Autopilot restricts privileged containers, hostPath volumes and
+  ## DaemonSets that mount host paths, and this exporter needs all three (the kubelet pod-resources socket and the
+  ## GPU driver directory on the node, and privileged access to the GPU device nodes). Use GKE Standard.
   enableDRACorrelation: true
+  ## Whether this chart's exporter asks DCGM for the DCGM_FI_PROF_* (profiling) fields: auto | enabled | disabled.
+  ## On GPUs older than Hopper only one DCGM hostengine per node can hold the profiling counters. On GKE, a
+  ## node pool that uses the GKE-managed driver (gke-gpu-driver-version default/latest) runs GKE's own
+  ## managed DCGM exporter, which holds them, and an exporter that then asks for the profiling fields does not
+  ## just lose them: it fails to start and the node reports no GPU metrics at all.
+  ##   auto      on GKE the profiling fields are left out of this chart's exporter and the agent reads them from GKE's
+  ##             managed exporter instead where there is one (job dcgm-exporter-gke-managed, profiling fields only);
+  ##             everywhere else they are kept.
+  ##   enabled   always ask for them. Use it on a GKE cluster whose GPU pools all use a driver that GKE does
+  ##             not manage (cos-gpu-installer, or the NVIDIA GPU Operator), where nothing competes for them.
+  ##   disabled  never ask for them.
+  ## One answer is rendered for the whole cluster, so a cluster that mixes managed-driver pools with others
+  ## loses the fields on all of them under auto. See the dcgm-exporter.profilingOmitted helper for why the
+  ## chart does not look for GKE's managed exporter at install time.
+  profiling: auto
+  ## GKE only: the node's NVIDIA driver userspace libraries, mounted read-only at /usr/local/nvidia, with
+  ## LD_LIBRARY_PATH pointing there. /home/kubernetes/bin/nvidia is where GKE's managed driver and GKE's
+  ## cos-gpu-installer put them. The exporter also needs the GPU device nodes: on GKE it runs privileged by
+  ## default (see securityContext). Without the mount and privileged, NVML fails to initialise and the exporter
+  ## reports Ready while serving no metrics. A driver the NVIDIA GPU Operator installs does not live there:
+  ## set enabled to false and give the exporter the driver by annotation (podAnnotations) instead.
+  nvidiaDriverMount:
+    enabled: true
+    hostPath: /home/kubernetes/bin/nvidia
+  ## How the exporter matches the GPU ids the kubelet reports for a pod to its GPUs, which is how it labels a series
+  ## with the pod, namespace and container using the GPU: "uid" or "device-name". Empty leaves the exporter's own
+  ## default (uid), which is right for NVIDIA's device plugin, including the one the NVIDIA GPU Operator installs.
+  ## GKE's own managed device plugin (node pools with gke-gpu-driver-version default or latest) reports device
+  ## names such as nvidia0, and GKE's managed exporter is set to device-name for that reason; set device-name when
+  ## this chart's exporter runs on those pools, or its series carry no pod attribution. One value applies to the
+  ## whole cluster, so a cluster that mixes GKE-managed pools with NVIDIA's device plugin cannot use both.
+  gpuIdType: ""
   name:
   image:
     repository: dcgm-exporter
@@ -856,6 +891,14 @@ dcgmExporter:
       memory: 750Mi
   ## Override root tolerations
   # tolerations: []
+  ## Annotations for the DCGM exporter pods. Replaces the root podAnnotations
+  ## for this component when set. Applied through the DcgmExporter resource's
+  ## metadata, which the operator copies onto the pods.
+  ## Example: GPU Operator with the NRI plugin on a node pool created with
+  ## `--gpu-driver None`. The NRI plugin injects the driver libraries into a pod
+  ## only when it requests them by annotation:
+  # podAnnotations:
+  #   nvidia.cdi.k8s.io/container.dcgm-exporter: "management.nvidia.com/gpu=all"
   configmap: dcgm-exporter-config-map
   arguments:
     - --web-config-file=/etc/dcgm-exporter/web-config.yaml
@@ -867,160 +910,19 @@ dcgmExporter:
   kubeletPath: /var/lib/kubelet/pod-resources
   serviceAccount:
     name: # override exporter service account name
+  ## On GKE the chart also sets privileged: true unless you set it here, because the exporter needs the GPU
+  ## device nodes (see nvidiaDriverMount). Set privileged: false to opt out, for example with the GPU Operator.
   securityContext:
     capabilities:
       add:
         - SYS_ADMIN
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-          - matchExpressions:
-              - key: node.kubernetes.io/instance-type
-                operator: In
-                values:
-                  ## NVIDIA GPU instance types
-                  - g3.4xlarge
-                  - g3.8xlarge
-                  - g3.16xlarge
-                  - g3s.xlarge
-                  - g4ad.2xlarge
-                  - g4ad.4xlarge
-                  - g4ad.8xlarge
-                  - g4ad.16xlarge
-                  - g4ad.xlarge
-                  - g4dn.2xlarge
-                  - g4dn.4xlarge
-                  - g4dn.8xlarge
-                  - g4dn.12xlarge
-                  - g4dn.16xlarge
-                  - g4dn.metal
-                  - g4dn.xlarge
-                  - g5.2xlarge
-                  - g5.4xlarge
-                  - g5.8xlarge
-                  - g5.12xlarge
-                  - g5.16xlarge
-                  - g5.24xlarge
-                  - g5.48xlarge
-                  - g5.xlarge
-                  - g5g.2xlarge
-                  - g5g.4xlarge
-                  - g5g.8xlarge
-                  - g5g.16xlarge
-                  - g5g.metal
-                  - g5g.xlarge
-                  - g6.2xlarge
-                  - g6.4xlarge
-                  - g6.8xlarge
-                  - g6.12xlarge
-                  - g6.16xlarge
-                  - g6.24xlarge
-                  - g6.48xlarge
-                  - g6.xlarge
-                  - g6e.2xlarge
-                  - g6e.4xlarge
-                  - g6e.8xlarge
-                  - g6e.12xlarge
-                  - g6e.16xlarge
-                  - g6e.24xlarge
-                  - g6e.48xlarge
-                  - g6e.xlarge
-                  - g7e.2xlarge
-                  - g7e.4xlarge
-                  - g7e.8xlarge
-                  - g7e.12xlarge
-                  - g7e.24xlarge
-                  - g7e.48xlarge
-                  - gr6.4xlarge
-                  - gr6.8xlarge
-                  - p2.8xlarge
-                  - p2.16xlarge
-                  - p2.xlarge
-                  - p3.2xlarge
-                  - p3.8xlarge
-                  - p3.16xlarge
-                  - p3dn.24xlarge
-                  - p4d.24xlarge
-                  - p4de.24xlarge
-                  - p5.48xlarge
-                  - p5e.48xlarge
-                  - p5en.48xlarge
-                  - p6-b200.48xlarge
-                  - p6-b300.48xlarge
-                  - p6e-gb200.36xlarge
-                  - ml.g3.4xlarge
-                  - ml.g3.8xlarge
-                  - ml.g3.16xlarge
-                  - ml.g3s.xlarge
-                  - ml.g4ad.2xlarge
-                  - ml.g4ad.4xlarge
-                  - ml.g4ad.8xlarge
-                  - ml.g4ad.16xlarge
-                  - ml.g4ad.xlarge
-                  - ml.g4dn.2xlarge
-                  - ml.g4dn.4xlarge
-                  - ml.g4dn.8xlarge
-                  - ml.g4dn.12xlarge
-                  - ml.g4dn.16xlarge
-                  - ml.g4dn.metal
-                  - ml.g4dn.xlarge
-                  - ml.g5.2xlarge
-                  - ml.g5.4xlarge
-                  - ml.g5.8xlarge
-                  - ml.g5.12xlarge
-                  - ml.g5.16xlarge
-                  - ml.g5.24xlarge
-                  - ml.g5.48xlarge
-                  - ml.g5.xlarge
-                  - ml.g5g.2xlarge
-                  - ml.g5g.4xlarge
-                  - ml.g5g.8xlarge
-                  - ml.g5g.16xlarge
-                  - ml.g5g.metal
-                  - ml.g5g.xlarge
-                  - ml.g6.2xlarge
-                  - ml.g6.4xlarge
-                  - ml.g6.8xlarge
-                  - ml.g6.12xlarge
-                  - ml.g6.16xlarge
-                  - ml.g6.24xlarge
-                  - ml.g6.48xlarge
-                  - ml.g6.xlarge
-                  - ml.g6e.2xlarge
-                  - ml.g6e.4xlarge
-                  - ml.g6e.8xlarge
-                  - ml.g6e.12xlarge
-                  - ml.g6e.16xlarge
-                  - ml.g6e.24xlarge
-                  - ml.g6e.48xlarge
-                  - ml.g6e.xlarge
-                  - ml.g7e.2xlarge
-                  - ml.g7e.4xlarge
-                  - ml.g7e.8xlarge
-                  - ml.g7e.12xlarge
-                  - ml.g7e.24xlarge
-                  - ml.g7e.48xlarge
-                  - ml.gr6.4xlarge
-                  - ml.gr6.8xlarge
-                  - ml.p2.8xlarge
-                  - ml.p2.16xlarge
-                  - ml.p2.xlarge
-                  - ml.p3.2xlarge
-                  - ml.p3.8xlarge
-                  - ml.p3.16xlarge
-                  - ml.p3dn.24xlarge
-                  - ml.p4d.24xlarge
-                  - ml.p4de.24xlarge
-                  - ml.p5.48xlarge
-                  - ml.p5e.48xlarge
-                  - ml.p5en.48xlarge
-                  - ml.p6-b200.48xlarge
-                  - ml.p6e-gb200.36xlarge
-              - key: eks.amazonaws.com/compute-type
-                operator: NotIn
-                values:
-                  - fargate
+  ## Node affinity for the DCGM exporter. Leave it empty to use the default for the platform named by
+  ## k8sMode, chosen by the dcgm-exporter.affinity helper:
+  ##   GKE            nodes that carry cloud.google.com/gke-accelerator (any GPU model)
+  ##   everything else  node.kubernetes.io/instance-type is an NVIDIA GPU instance type, and the node is not Fargate
+  ## Setting it replaces the platform default entirely. It is empty here, not the EC2 default, so that a
+  ## value you set is not merged with a default you cannot see.
+  affinity: {}
   nodeSelector:
     kubernetes.io/os: linux
 neuronMonitor:

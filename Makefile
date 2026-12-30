@@ -7,9 +7,9 @@ HELM=helm
 GOIMPORTS = $(TOOLS_BIN_DIR)/goimports
 LINTER = $(TOOLS_BIN_DIR)/golangci-lint
 
-.PHONY: all deps tidy helm-lint helm-flag-matrix helm-yaml-injection helm-cert-manager helm-neuron-shape helm-csi-shape helm-kserve-shape helm-vllm-shape helm-sglang-shape helm-model-server-shape helm-ray-shape helm-knative-shape helm-otel-ci-filters helm-otlp-endpoint helm-availability-zone helm-dcgm-metrics-csv helm-service-identity-exec helm-prometheus-monitor-matrix helm-java-profiling helm-crd-upgrade-job gpu-test-gate check_secrets fmt lint install-goimports install-golangci-lint
+.PHONY: all deps tidy helm-lint helm-flag-matrix helm-yaml-injection helm-cert-manager helm-neuron-shape helm-csi-shape helm-kserve-shape helm-vllm-shape helm-sglang-shape helm-model-server-shape helm-ray-shape helm-knative-shape helm-otel-ci-filters helm-otlp-endpoint helm-availability-zone helm-dcgm-metrics-csv helm-service-identity-exec helm-prometheus-monitor-matrix helm-java-profiling helm-crd-upgrade-job gpu-test-gate check_secrets fmt lint install-goimports install-golangci-lint helm-dcgm-affinity helm-dcgm-pod-annotations helm-dcgm-gke-profiling-driver
 
-all: deps tidy check_secrets fmt lint helm-lint helm-flag-matrix helm-yaml-injection helm-cert-manager helm-neuron-shape helm-csi-shape helm-kserve-shape helm-vllm-shape helm-sglang-shape helm-model-server-shape helm-ray-shape helm-knative-shape helm-otel-ci-filters helm-otlp-endpoint helm-availability-zone helm-dcgm-metrics-csv helm-service-identity-exec helm-prometheus-monitor-matrix helm-java-profiling helm-crd-upgrade-job gpu-test-gate
+all: deps tidy check_secrets fmt lint helm-lint helm-flag-matrix helm-yaml-injection helm-cert-manager helm-neuron-shape helm-csi-shape helm-kserve-shape helm-vllm-shape helm-sglang-shape helm-model-server-shape helm-ray-shape helm-knative-shape helm-otel-ci-filters helm-otlp-endpoint helm-availability-zone helm-dcgm-metrics-csv helm-service-identity-exec helm-prometheus-monitor-matrix helm-java-profiling helm-crd-upgrade-job gpu-test-gate helm-dcgm-affinity helm-dcgm-pod-annotations helm-dcgm-gke-profiling-driver
 
 install-goimports:
 	GOBIN=$(TOOLS_BIN_DIR) go install golang.org/x/tools/cmd/goimports@v0.40.0
@@ -82,6 +82,15 @@ helm-availability-zone:
 
 helm-dcgm-metrics-csv:
 	bash charts/amazon-cloudwatch-observability/tests/dcgm_metrics_csv.sh
+
+helm-dcgm-affinity:
+	bash charts/amazon-cloudwatch-observability/tests/dcgm_affinity.sh
+
+helm-dcgm-pod-annotations:
+	bash charts/amazon-cloudwatch-observability/tests/dcgm_pod_annotations.sh
+
+helm-dcgm-gke-profiling-driver:
+	bash charts/amazon-cloudwatch-observability/tests/dcgm_gke_profiling_driver.sh
 
 helm-service-identity-exec:
 	bash charts/amazon-cloudwatch-observability/tests/service_identity_exec.sh

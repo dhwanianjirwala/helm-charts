@@ -1355,6 +1355,76 @@ winning on key collision.
 {{- end -}}
 
 {{/*
+dcgmExporter.profiling as one of auto, enabled, disabled. A boolean is accepted: true is enabled, false is
+disabled. Anything else fails the render.
+*/}}
+{{- define "dcgm-exporter.profiling" -}}
+{{- $profiling := .Values.dcgmExporter.profiling -}}
+{{- if kindIs "invalid" $profiling -}}
+{{- $profiling = "auto" -}}
+{{- end -}}
+{{- if kindIs "bool" $profiling -}}
+{{- $profiling = ternary "enabled" "disabled" $profiling -}}
+{{- end -}}
+{{- if not (has $profiling (list "auto" "enabled" "disabled")) -}}
+{{- fail (printf "dcgmExporter.profiling must be auto, enabled or disabled (or a boolean), got %v" $profiling) -}}
+{{- end -}}
+{{- $profiling -}}
+{{- end -}}
+
+{{/*
+"true" when this chart's DCGM exporter leaves the DCGM_FI_PROF_* (profiling) fields out.
+  disabled: always.  enabled: never.
+  auto: never outside GKE. On GKE always, because a GKE node pool that uses the GKE-managed driver
+    (gke-gpu-driver-version default/latest) runs GKE's own managed DCGM exporter, which holds the GPU's
+    profiling counters, and an exporter that then asks for the profiling fields does not just lose them: it
+    fails to start and the node reports no GPU metrics at all. Nothing in the cluster tells the chart, ahead
+    of time and reliably, which kind of pool a node will be: set dcgmExporter.profiling to enabled on a
+    cluster whose GPU pools all use a driver that GKE does not manage.
+
+What was considered, and left out: deciding it at install time from the cluster, with `lookup`
+(it works as the commented-out block below, and was tested against a live cluster).
+  - `helm template`, `--dry-run=client` and Argo CD rendering cannot look anything up, and a cluster always
+    has nodes, so an empty node lookup means "cannot tell": leave the fields out.
+  - Nodes readable and a DaemonSet labelled app.kubernetes.io/name=gke-managed-dcgm-exporter in
+    gke-managed-system: managed DCGM is running: leave the fields out. Nodes readable and no such
+    DaemonSet: keep them.
+  Why it was not used: GKE creates that DaemonSet on its own, a minute or two after the first managed-driver
+  GPU node appears, not when the cluster is created. When the chart is installed together with a new GPU node
+  pool (the integration tests do this), when a managed pool is added later, or when the cluster autoscaler
+  adds one, the lookup finds nothing, keeps the profiling fields, and the exporter then crash-loops on the
+  node where GKE's exporter arrives. The answer is also rendered once for the whole cluster and only
+  refreshed by `helm upgrade`. It is kept here so the reviewers can decide whether it is worth the
+  trade-off. A user who can list nodes but not read DaemonSets in gke-managed-system would also get a
+  false "absent".
+*/}}
+{{- define "dcgm-exporter.profilingOmitted" -}}
+{{- $profiling := include "dcgm-exporter.profiling" . -}}
+{{- if eq $profiling "disabled" -}}
+true
+{{- else if and (eq $profiling "auto") (eq .Values.k8sMode "GKE") -}}
+true
+{{- /*
+{{- else if and (eq $profiling "auto") (eq .Values.k8sMode "GKE") -}}
+{{- $nodes := lookup "v1" "Node" "" "" -}}
+{{- $readable := and $nodes (kindIs "map" $nodes) (hasKey $nodes "items") (gt (len $nodes.items) 0) -}}
+{{- if not $readable -}}
+true
+{{- else -}}
+{{- $sets := lookup "apps/v1" "DaemonSet" "gke-managed-system" "" -}}
+{{- if and $sets (kindIs "map" $sets) (hasKey $sets "items") -}}
+{{- range $sets.items -}}
+{{- if eq (index (.metadata.labels | default dict) "app.kubernetes.io/name" | default "") "gke-managed-dcgm-exporter" -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+*/ -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 issuerRef for the agent cert-manager Certificates: agent.certManager.issuerRef when
 set, otherwise the chart's CA Issuer from certmanager.yaml. A customer issuer must
 sign every agent certificate from one CA, because each TLS client trusts the
@@ -1369,6 +1439,175 @@ name: "agent-ca-issuer"
 {{- end -}}
 {{- end -}}
 
+{{/*
+Node affinity for the DCGM exporter.
+Uses dcgmExporter.affinity when it is set, otherwise the default for the
+platform named by k8sMode.
+*/}}
+{{- define "dcgm-exporter.affinity" -}}
+{{- if .Values.dcgmExporter.affinity -}}
+{{- toYaml .Values.dcgmExporter.affinity -}}
+{{- else if eq .Values.k8sMode "GKE" -}}
+nodeAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    nodeSelectorTerms:
+      # GKE sets cloud.google.com/gke-accelerator to the accelerator type on every GPU node pool, so
+      # checking only that it exists matches any GPU model (T4, L4, A100, H100, ...).
+      - matchExpressions:
+          - key: cloud.google.com/gke-accelerator
+            operator: Exists
+{{- else -}}
+nodeAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    nodeSelectorTerms:
+      - matchExpressions:
+          - key: node.kubernetes.io/instance-type
+            operator: In
+            values:
+              ## NVIDIA GPU instance types
+              - g3.4xlarge
+              - g3.8xlarge
+              - g3.16xlarge
+              - g3s.xlarge
+              - g4ad.2xlarge
+              - g4ad.4xlarge
+              - g4ad.8xlarge
+              - g4ad.16xlarge
+              - g4ad.xlarge
+              - g4dn.2xlarge
+              - g4dn.4xlarge
+              - g4dn.8xlarge
+              - g4dn.12xlarge
+              - g4dn.16xlarge
+              - g4dn.metal
+              - g4dn.xlarge
+              - g5.2xlarge
+              - g5.4xlarge
+              - g5.8xlarge
+              - g5.12xlarge
+              - g5.16xlarge
+              - g5.24xlarge
+              - g5.48xlarge
+              - g5.xlarge
+              - g5g.2xlarge
+              - g5g.4xlarge
+              - g5g.8xlarge
+              - g5g.16xlarge
+              - g5g.metal
+              - g5g.xlarge
+              - g6.2xlarge
+              - g6.4xlarge
+              - g6.8xlarge
+              - g6.12xlarge
+              - g6.16xlarge
+              - g6.24xlarge
+              - g6.48xlarge
+              - g6.xlarge
+              - g6e.2xlarge
+              - g6e.4xlarge
+              - g6e.8xlarge
+              - g6e.12xlarge
+              - g6e.16xlarge
+              - g6e.24xlarge
+              - g6e.48xlarge
+              - g6e.xlarge
+              - g7e.2xlarge
+              - g7e.4xlarge
+              - g7e.8xlarge
+              - g7e.12xlarge
+              - g7e.24xlarge
+              - g7e.48xlarge
+              - gr6.4xlarge
+              - gr6.8xlarge
+              - p2.8xlarge
+              - p2.16xlarge
+              - p2.xlarge
+              - p3.2xlarge
+              - p3.8xlarge
+              - p3.16xlarge
+              - p3dn.24xlarge
+              - p4d.24xlarge
+              - p4de.24xlarge
+              - p5.48xlarge
+              - p5e.48xlarge
+              - p5en.48xlarge
+              - p6-b200.48xlarge
+              - p6-b300.48xlarge
+              - p6e-gb200.36xlarge
+              - ml.g3.4xlarge
+              - ml.g3.8xlarge
+              - ml.g3.16xlarge
+              - ml.g3s.xlarge
+              - ml.g4ad.2xlarge
+              - ml.g4ad.4xlarge
+              - ml.g4ad.8xlarge
+              - ml.g4ad.16xlarge
+              - ml.g4ad.xlarge
+              - ml.g4dn.2xlarge
+              - ml.g4dn.4xlarge
+              - ml.g4dn.8xlarge
+              - ml.g4dn.12xlarge
+              - ml.g4dn.16xlarge
+              - ml.g4dn.metal
+              - ml.g4dn.xlarge
+              - ml.g5.2xlarge
+              - ml.g5.4xlarge
+              - ml.g5.8xlarge
+              - ml.g5.12xlarge
+              - ml.g5.16xlarge
+              - ml.g5.24xlarge
+              - ml.g5.48xlarge
+              - ml.g5.xlarge
+              - ml.g5g.2xlarge
+              - ml.g5g.4xlarge
+              - ml.g5g.8xlarge
+              - ml.g5g.16xlarge
+              - ml.g5g.metal
+              - ml.g5g.xlarge
+              - ml.g6.2xlarge
+              - ml.g6.4xlarge
+              - ml.g6.8xlarge
+              - ml.g6.12xlarge
+              - ml.g6.16xlarge
+              - ml.g6.24xlarge
+              - ml.g6.48xlarge
+              - ml.g6.xlarge
+              - ml.g6e.2xlarge
+              - ml.g6e.4xlarge
+              - ml.g6e.8xlarge
+              - ml.g6e.12xlarge
+              - ml.g6e.16xlarge
+              - ml.g6e.24xlarge
+              - ml.g6e.48xlarge
+              - ml.g6e.xlarge
+              - ml.g7e.2xlarge
+              - ml.g7e.4xlarge
+              - ml.g7e.8xlarge
+              - ml.g7e.12xlarge
+              - ml.g7e.24xlarge
+              - ml.g7e.48xlarge
+              - ml.gr6.4xlarge
+              - ml.gr6.8xlarge
+              - ml.p2.8xlarge
+              - ml.p2.16xlarge
+              - ml.p2.xlarge
+              - ml.p3.2xlarge
+              - ml.p3.8xlarge
+              - ml.p3.16xlarge
+              - ml.p3dn.24xlarge
+              - ml.p4d.24xlarge
+              - ml.p4de.24xlarge
+              - ml.p5.48xlarge
+              - ml.p5e.48xlarge
+              - ml.p5en.48xlarge
+              - ml.p6-b200.48xlarge
+              - ml.p6e-gb200.36xlarge
+          - key: eks.amazonaws.com/compute-type
+            operator: NotIn
+            values:
+              - fargate
+{{- end -}}
+{{- end -}}
 {{/*
 duration of the agent cert-manager Certificates: agent.autoGenerateCert.expiryDays,
 so they last as long as the Helm-generated certificates. Not every TLS endpoint

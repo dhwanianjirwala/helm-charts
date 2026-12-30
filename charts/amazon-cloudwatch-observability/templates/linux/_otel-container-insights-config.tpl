@@ -76,6 +76,35 @@ receivers:
                 - dcgm-exporter-service:9400
   {{- end }}
 
+  {{- if and .Values.dcgmExporter.enabled (eq .Values.k8sMode "GKE") (eq (include "dcgm-exporter.profiling" .) "auto") }}
+  # GKE's own managed DCGM exporter (namespace gke-managed-system), on nodes that use the GKE-managed driver.
+  # It holds the GPU's profiling counters, so this chart's exporter leaves the DCGM_FI_PROF_* fields out and they
+  # are read from GKE's exporter instead (filter/cw_k8s_ci_v0_dcgm_gke_managed keeps only those). It has no
+  # Service in front of it and serves plain HTTP, so it is found by pod discovery on the agent's own node. On a
+  # cluster without it this job finds no target.
+  prometheus/cw_k8s_ci_v0_dcgm_gke_managed:
+    config:
+      scrape_configs:
+        - job_name: dcgm-exporter-gke-managed
+          scrape_interval: {{ .Values.otelContainerInsights.metricResolution }}
+          scrape_timeout: {{ include "otel-container-insights.scrapeTimeout" . }}
+          kubernetes_sd_configs:
+            - role: pod
+              namespaces:
+                names:
+                  - gke-managed-system
+          relabel_configs:
+            - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+              regex: gke-managed-dcgm-exporter
+              action: keep
+            - source_labels: [__meta_kubernetes_pod_node_name]
+              regex: ${env:K8S_NODE_NAME}
+              action: keep
+            - source_labels: [__meta_kubernetes_pod_container_port_name]
+              regex: metrics
+              action: keep
+  {{- end }}
+
   {{- if .Values.neuronMonitor.enabled }}
   prometheus/cw_k8s_ci_v0_neuron:
     config:
@@ -532,6 +561,17 @@ processors:
       metric:
         - IsMatch(name, "^(up|scrape_duration_seconds|scrape_samples_scraped|scrape_samples_post_metric_relabeling|scrape_series_added|node_scrape_collector_duration_seconds|node_scrape_collector_success)$")
 
+{{- if and .Values.dcgmExporter.enabled (eq .Values.k8sMode "GKE") (eq (include "dcgm-exporter.profiling" .) "auto") }}
+  # GKE's exporter serves a field list of its own, and most of its families are ones this chart's exporter also
+  # serves. Keep only the profiling fields, which this chart's exporter leaves out on GKE; everything else comes
+  # from this chart's exporter, so nothing is reported twice.
+  filter/cw_k8s_ci_v0_dcgm_gke_managed:
+    error_mode: ignore
+    metrics:
+      metric:
+        - not IsMatch(name, "^DCGM_FI_PROF_")
+{{- end }}
+
 {{- if dig "enabled" false (.Values.otelPrometheusMonitor | default dict) }}
   # ServiceMonitor/PodMonitor pipeline: drop the scrape metadata series but keep up, so
   # up == 0 shows a monitor target that fails to scrape (auth rejected, pod down, wrong port).
@@ -602,6 +642,11 @@ processors:
           - set(unit, "By/s") where name == "DCGM_FI_PROF_PCIE_RX_BYTES"
           - set(unit, "By/s") where name == "DCGM_FI_PROF_NVLINK_TX_BYTES"
           - set(unit, "By/s") where name == "DCGM_FI_PROF_NVLINK_RX_BYTES"
+{{- if and .Values.dcgmExporter.enabled (eq .Values.k8sMode "GKE") (eq (include "dcgm-exporter.profiling" .) "auto") }}
+          # GKE's exporter names two profiling fields differently from this chart's
+          - set(unit, "1") where name == "DCGM_FI_PROF_GR_ENGINE_ACTIVE"
+          - set(unit, "1") where name == "DCGM_FI_PROF_DRAM_ACTIVE"
+{{- end }}
           - set(unit, "1") where name == "DCGM_EXP_XID_ERRORS_COUNT"
           - set(unit, "1") where name == "DCGM_EXP_CLOCK_EVENTS_COUNT"
           - set(unit, "1") where name == "DCGM_EXP_GPU_HEALTH_STATUS"
@@ -676,6 +721,21 @@ processors:
         statements:
           - set(scope.name, "github.com/NVIDIA/dcgm-exporter")
           - set(scope.version, "{{ .Values.dcgmExporter.image.tag }}")
+          - set(scope.schema_url, "")
+          - set(attributes["cloudwatch.source"], "cloudwatch-agent")
+          - set(attributes["cloudwatch.solution"], "k8s-otel-container-insights")
+          - set(attributes["cloudwatch.pipeline"], "dcgm")
+  {{- end }}
+
+  {{- if and .Values.dcgmExporter.enabled (eq .Values.k8sMode "GKE") (eq (include "dcgm-exporter.profiling" .) "auto") }}
+  transform/cw_k8s_ci_v0_set_scope_dcgm_gke_managed:
+    error_mode: ignore
+    metric_statements:
+      - context: scope
+        statements:
+          - set(scope.name, "github.com/NVIDIA/dcgm-exporter")
+          # Not this chart's exporter image tag: GKE's exporter is a different build. An empty version says it is unknown.
+          - set(scope.version, "")
           - set(scope.schema_url, "")
           - set(attributes["cloudwatch.source"], "cloudwatch-agent")
           - set(attributes["cloudwatch.solution"], "k8s-otel-container-insights")
@@ -1562,6 +1622,14 @@ service:
     metrics/cw_k8s_ci_v0_dcgm:
       receivers: [prometheus/cw_k8s_ci_v0_dcgm]
       processors: [filter/cw_k8s_ci_v0_scrape_metadata, transform/cw_k8s_ci_v0_drop_deprecated_semconv, transform/cw_k8s_ci_v0_set_unit, metricstarttime/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_cluster_name, groupbyattrs/cw_k8s_ci_v0_dcgm, transform/cw_k8s_ci_v0_dcgm_promote, {{ if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}transform/cw_k8s_ci_v0_device_namespaces, {{ end }}k8sattributes/cw_k8s_ci_v0_pod, transform/cw_k8s_ci_v0_set_node_name, transform/cw_k8s_ci_v0_promote_node_name, k8sattributes/cw_k8s_ci_v0_node, resourcedetection/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_scope_dcgm, transform/cw_k8s_ci_v0_clear_schema_url, transform/cw_k8s_ci_v0_set_cloud_resource_id, transform/cw_k8s_ci_v0_set_workload, transform/cw_k8s_ci_v0_service_identity, transform/cw_k8s_ci_v0_pod_topology, {{ if include "otel-container-insights.metricsLabelFilterEnabled" . }}transform/cw_k8s_ci_v0_metrics_labels, {{ end }}awsattributelimit/cw_k8s_ci_v0, {{ if include "otel-container-insights.metricNamesFilterEnabled" . }}filter/cw_k8s_ci_v0_metric_names, {{ end }}batch/cw_k8s_ci_v0_metrics_dest]
+      exporters:
+        - otlphttp/cw_k8s_ci_v0_metrics_dest
+    {{- end }}
+
+    {{- if and .Values.dcgmExporter.enabled (eq .Values.k8sMode "GKE") (eq (include "dcgm-exporter.profiling" .) "auto") }}
+    metrics/cw_k8s_ci_v0_dcgm_gke_managed:
+      receivers: [prometheus/cw_k8s_ci_v0_dcgm_gke_managed]
+      processors: [filter/cw_k8s_ci_v0_scrape_metadata, filter/cw_k8s_ci_v0_dcgm_gke_managed, transform/cw_k8s_ci_v0_drop_deprecated_semconv, transform/cw_k8s_ci_v0_set_unit, metricstarttime/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_cluster_name, groupbyattrs/cw_k8s_ci_v0_dcgm, transform/cw_k8s_ci_v0_dcgm_promote, {{ if include "otel-container-insights.metricsNamespaceFilterEnabled" . }}transform/cw_k8s_ci_v0_device_namespaces, {{ end }}k8sattributes/cw_k8s_ci_v0_pod, transform/cw_k8s_ci_v0_set_node_name, transform/cw_k8s_ci_v0_promote_node_name, k8sattributes/cw_k8s_ci_v0_node, resourcedetection/cw_k8s_ci_v0, transform/cw_k8s_ci_v0_set_scope_dcgm_gke_managed, transform/cw_k8s_ci_v0_clear_schema_url, transform/cw_k8s_ci_v0_set_cloud_resource_id, transform/cw_k8s_ci_v0_set_workload, transform/cw_k8s_ci_v0_service_identity, transform/cw_k8s_ci_v0_pod_topology, {{ if include "otel-container-insights.metricsLabelFilterEnabled" . }}transform/cw_k8s_ci_v0_metrics_labels, {{ end }}awsattributelimit/cw_k8s_ci_v0, {{ if include "otel-container-insights.metricNamesFilterEnabled" . }}filter/cw_k8s_ci_v0_metric_names, {{ end }}batch/cw_k8s_ci_v0_metrics_dest]
       exporters:
         - otlphttp/cw_k8s_ci_v0_metrics_dest
     {{- end }}
